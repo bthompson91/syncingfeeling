@@ -192,9 +192,12 @@ one synced timeline, each folder becoming a camera row.</div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
-async function pick(id){const r=await fetch('/choose');const d=await r.json();
- if(d.path){const el=$(id);
-  el.value=(id==='folder'&&el.value.trim())?el.value.trim()+'\n'+d.path:d.path;}
+async function pick(id){const multi=id==='folder';
+ const r=await fetch('/choose?multi='+(multi?1:0)+'&prompt='+
+  encodeURIComponent(multi?'Choose shoot folder(s)':'Choose the output folder'));
+ const d=await r.json();
+ if(d.paths&&d.paths.length){const el=$(id);
+  el.value=multi&&el.value.trim()?el.value.trim()+'\n'+d.paths.join('\n'):d.paths.join('\n');}
  else if(d.error)alert(d.error);}
 $('choose').onclick=()=>pick('folder');
 $('chooseout').onclick=()=>pick('out');
@@ -493,24 +496,36 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif u.path == "/choose":
+            q = parse_qs(u.query)
+            multi = q.get("multi", ["0"])[0] == "1"
+            prompt = q.get("prompt", ["Choose a folder"])[0]
             if platform.system() != "Darwin":
                 # folder picker: Mac osascript, Windows/Linux via tkinter if present
                 try:
                     import tkinter as tk
                     from tkinter import filedialog
                     root = tk.Tk(); root.withdraw()
-                    path = filedialog.askdirectory(title="Choose a folder")
+                    root.attributes("-topmost", True)
+                    path = filedialog.askdirectory(title=prompt, parent=root)
                     root.destroy()
-                    return self.send_json({"path": path} if path
+                    return self.send_json({"paths": [path]} if path
                                           else {"error": "No folder chosen."})
                 except Exception:
                     return self.send_json(
                         {"error": "No folder picker here; paste the path."})
-            r = subprocess.run(["osascript", "-e",
-                                'POSIX path of (choose folder with prompt '
-                                '"Choose the shoot folder")'],
+            # activate first or the dialog opens behind the browser
+            multi_as = " with multiple selections allowed" if multi else ""
+            script = ('tell application "System Events" to activate\n'
+                      'set chosen to choose folder with prompt "%s"%s\n'
+                      'if class of chosen is not list then set chosen to {chosen}\n'
+                      'set out to ""\n'
+                      'repeat with f in chosen\n'
+                      'set out to out & POSIX path of f & linefeed\n'
+                      'end repeat\nreturn out' % (prompt, multi_as))
+            r = subprocess.run(["osascript", "-e", script],
                                capture_output=True, text=True)
-            self.send_json({"path": r.stdout.strip()} if r.returncode == 0
+            paths = [p for p in r.stdout.splitlines() if p.strip()]
+            self.send_json({"paths": paths} if r.returncode == 0 and paths
                            else {"error": "No folder chosen."})
         elif u.path == "/peaks":
             i = int(parse_qs(u.query).get("i", ["0"])[0])
