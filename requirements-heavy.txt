@@ -1,0 +1,12 @@
+# SyncingFeeling heavy models - forced install, several GB with PyTorch.
+# First run will take a while and download model weights on first use.
+torch
+torchaudio
+demucs
+pyannote.audio
+whisperx
+mediapipe
+open-clip-torch
+DeepFilterNet
+syncnet-python
+Pillow

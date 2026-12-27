@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+SyncingFeeling-output/
+*-output/
+.DS_Store
+models/*.onnx

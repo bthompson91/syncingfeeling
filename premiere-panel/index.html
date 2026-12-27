@@ -1,0 +1,35 @@
+<!doctype html><html><head><meta charset=utf-8><title>SyncingFeeling</title>
+<style>body{background:#232323;color:#eee;font:14px sans-serif;padding:14px}
+input{width:100%;box-sizing:border-box;padding:8px;margin:4px 0}
+button{background:#8a2b3a;color:#fff;border:0;padding:10px 16px;border-radius:7px}
+#log{white-space:pre-wrap;font:12px monospace;color:#bbb}</style></head><body>
+<h3>SyncingFeeling</h3>
+<label>Shoot folder<input id=folder placeholder="/path/to/shoot"></label>
+<label>SyncingFeeling folder<input id=home placeholder="/path/to/syncingfeeling"></label>
+<p><button id=run>Sync and import XML</button></p>
+<div id=log></div>
+<script>
+// CEP panel: runs SyncingFeeling CLI with Node, then imports the XML into Premiere.
+const log=m=>document.getElementById('log').textContent+=m+'\n';
+document.getElementById('run').onclick=()=>{
+  const folder=document.getElementById('folder').value.trim();
+  const home=document.getElementById('home').value.trim();
+  if(!folder||!home){log('Fill both paths');return;}
+  try{
+    const {execFile}=require('child_process');
+    const py=home+'/.venv/bin/python';
+    log('Syncing '+folder+' ...');
+    execFile(py,[home+'/syncingfeeling.py',folder,'--replace-audio','--label','colour'],
+      (err,stdout,stderr)=>{
+        log(stdout||''); if(err){log('ERROR '+err.message+' '+stderr);return;}
+        const m=stdout.match(/File > Import > Timeline > (.+\.xml)/);
+        if(m&&window.__adobe_cep__){
+          const xml=m[1].trim().replace(/\\/g,'\\\\').replace(/"/g,'\\"');
+          window.__adobe_cep__.evalScript(
+            'app.project.importFiles(["'+xml+'"],true,app.project.rootItem,false)',
+            r=>log('Imported into Premiere: '+r));
+        }else log('Done. Import the XML above via File > Import.');
+      });
+  }catch(e){log('Node unavailable in this panel host: '+e.message);}
+};
+</script></body></html>
