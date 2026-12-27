@@ -31,8 +31,9 @@ from urllib.parse import quote
 
 # bundled ffmpeg/ffprobe in ./bin win over a missing system install
 _bin = Path(__file__).resolve().parent / "bin"
-if (_bin / "ffprobe").exists() or (_bin / "ffprobe.exe").exists():
-    os.environ["PATH"] = str(_bin) + os.pathsep + os.environ.get("PATH", "")
+for _extra in (str(_bin), "/opt/homebrew/bin", "/usr/local/bin"):
+    if Path(_extra).exists():
+        os.environ["PATH"] = _extra + os.pathsep + os.environ.get("PATH", "")
 
 import numpy as np
 
