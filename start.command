@@ -17,10 +17,16 @@ if [ ! -x .venv/bin/python ]; then
     echo "OpenCV failed to install - face assist will be off, audio sync still works."
   .venv/bin/pip install --quiet mlx-whisper pyaaf2 || \
     echo "mlx-whisper pyaaf2 failed to install - transcript assist will be off."
+fi
+if [ ! -f .venv/.heavy-done ]; then
   echo "Installing heavy models (PyTorch, Demucs, pyannote, WhisperX,"
   echo "MediaPipe, CLIP, DeepFilterNet, SyncNet) - several GB, go make tea..."
-  .venv/bin/pip install -r requirements-heavy.txt || \
-    echo "Some heavy models failed to install - SyncingFeeling still runs without them."
+  # one by one: a single incompatible package must not kill the rest
+  for pkg in torch torchaudio demucs pyannote.audio whisperx mediapipe \
+             open-clip-torch DeepFilterNet syncnet-python Pillow; do
+    .venv/bin/pip install --quiet "$pkg" || echo "  $pkg failed - that method stays off"
+  done
+  touch .venv/.heavy-done
 fi
 if [ -z "$HF_TOKEN" ]; then
   echo "Note: pyannote diarisation needs a free HuggingFace token in HF_TOKEN"
