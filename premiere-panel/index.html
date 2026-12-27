@@ -2,6 +2,7 @@
 <style>body{background:#232323;color:#eee;font:14px sans-serif;padding:14px}
 input{width:100%;box-sizing:border-box;padding:8px;margin:4px 0}
 button{background:#8a2b3a;color:#fff;border:0;padding:10px 16px;border-radius:7px}
+button:disabled{opacity:.45}
 #log{white-space:pre-wrap;font:12px monospace;color:#bbb}</style></head><body>
 <h3>SyncingFeeling</h3>
 <label>Shoot folder<input id=folder placeholder="/path/to/shoot"></label>
@@ -10,26 +11,51 @@ button{background:#8a2b3a;color:#fff;border:0;padding:10px 16px;border-radius:7p
 <div id=log></div>
 <script>
 // CEP panel: runs SyncingFeeling CLI with Node, then imports the XML into Premiere.
-const log=m=>document.getElementById('log').textContent+=m+'\n';
+const log=m=>{const el=document.getElementById('log');
+  el.textContent+=m;};
 document.getElementById('run').onclick=()=>{
+  const btn=document.getElementById('run');
+  if(btn.disabled)return;
   const folder=document.getElementById('folder').value.trim();
-  const home=document.getElementById('home').value.trim();
-  if(!folder||!home){log('Fill both paths');return;}
+  const home=document.getElementById('home').value.trim().replace(/[\\/]+$/,'');
+  if(!folder||!home){log('Fill both paths\n');return;}
+  let spawn;
+  try{spawn=require('child_process').spawn;}
+  catch(e){log('Node unavailable in this panel host: '+e.message+'\n');return;}
+  // Cross-platform venv python: Scripts\python.exe on Windows, bin/python else.
+  const win=(typeof process!=='undefined'&&process.platform==='win32');
+  const sep=win?'\\':'/';
+  const py=home+sep+(win?'.venv\\Scripts\\python.exe':'.venv/bin/python');
+  const script=home+sep+'syncingfeeling.py';
+  btn.disabled=true;
+  log('Syncing '+folder+' ...\n');
+  let out='';
+  let child;
   try{
-    const {execFile}=require('child_process');
-    const py=home+'/.venv/bin/python';
-    log('Syncing '+folder+' ...');
-    execFile(py,[home+'/syncingfeeling.py',folder,'--replace-audio','--label','colour'],
-      (err,stdout,stderr)=>{
-        log(stdout||''); if(err){log('ERROR '+err.message+' '+stderr);return;}
-        const m=stdout.match(/File > Import > Timeline > (.+\.xml)/);
-        if(m&&window.__adobe_cep__){
-          const xml=m[1].trim().replace(/\\/g,'\\\\').replace(/"/g,'\\"');
-          window.__adobe_cep__.evalScript(
-            'app.project.importFiles(["'+xml+'"],true,app.project.rootItem,false)',
-            r=>log('Imported into Premiere: '+r));
-        }else log('Done. Import the XML above via File > Import.');
-      });
-  }catch(e){log('Node unavailable in this panel host: '+e.message);}
+    // spawn + streaming: no maxBuffer ceiling on a long sync's output.
+    child=spawn(py,[script,folder,'--replace-audio','--label','colour']);
+  }catch(e){
+    btn.disabled=false;
+    log('ERROR could not start '+py+': '+e.message+'\n');
+    return;
+  }
+  child.stdout.on('data',d=>{const t=d.toString();out+=t;log(t);});
+  child.stderr.on('data',d=>log(d.toString()));
+  child.on('error',e=>{
+    btn.disabled=false;
+    log('ERROR could not run '+py+': '+e.message+
+        ' (has the launcher created the .venv in that folder?)\n');
+  });
+  child.on('close',code=>{
+    btn.disabled=false;
+    if(code!==0){log('ERROR SyncingFeeling exited with code '+code+'\n');return;}
+    const m=out.match(/File > Import > Timeline > (.+\.xml)/);
+    if(m&&window.__adobe_cep__){
+      const xml=m[1].trim().replace(/\\/g,'\\\\').replace(/"/g,'\\"');
+      window.__adobe_cep__.evalScript(
+        'app.project.importFiles(["'+xml+'"],true,app.project.rootItem,false)',
+        r=>log('Imported into Premiere: '+r+'\n'));
+    }else log('Done. Import the XML above via File > Import.\n');
+  });
 };
 </script></body></html>

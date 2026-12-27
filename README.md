@@ -9,9 +9,21 @@ with no timecode and no clap, exports a Resolve timeline (FCP7 XML).
 
 ## Run it (Mac)
 
-Double-click `start.command`. First run sets up a local venv (numpy + OpenCV)
-and needs ffmpeg (`brew install ffmpeg`). Browser opens at 127.0.0.1:8791.
-Nothing leaves the machine.
+Double-click `start.command` (Mac), `start.bat` (Windows) or run
+`start.sh` (Linux). First run is the big one: it creates a local `.venv`,
+installs numpy + OpenCV + the heavy models (PyTorch, Demucs, pyannote,
+MediaPipe, CLIP, DeepFilterNet, SyncNet - several GB, installed one by one
+so a single incompatible package just leaves that method off, and retried
+on the next launch), downloads the YuNet/SFace face models into `models/`
+(not bundled in git), and fetches a static ffmpeg/ffprobe into `bin/` via
+the portable-ffmpeg pip package if the system has none - no separate
+ffmpeg install needed. Model weights for the heavy methods download on
+first use. Later launches skip all of that. Browser opens at
+127.0.0.1:8791. Nothing leaves the machine.
+
+There is also a native desktop shell in `native/` (Tauri; macOS built and
+launch-verified, Windows/Linux not yet built) - see `native/README.md`.
+The web UI above remains the full-featured one.
 
 If macOS says Apple could not verify `start.command` is free of malware,
 that is Gatekeeper on an unsigned download, not a detection. Right-click
@@ -117,7 +129,8 @@ tracks you do not want, keep the recorder.
 
 ## Test
 
-`python3 tests/test_synthetic.py` and `python3 tests/test_transcript.py` - known offsets, wrong camera clock,
+`python3 tests/test_synthetic.py`, `python3 tests/test_transcript.py`
+and `python3 tests/test_page_js.py` (syntax-checks the web UI script) - known offsets, wrong camera clock,
 silent clip, XML track check. All offsets recovered to 0 ms on synthetic
 audio; real wedding audio is the real test.
 
@@ -174,8 +187,8 @@ used to rescue clips audio cannot place:
 
 ## v0.7 - every sync method
 
-`--methods` now also: identity (SFace face-identity embeddings, model
-bundled in models/, ~39MB), separation (harmonic/percussive source
+`--methods` now also: identity (SFace face-identity embeddings; model downloaded
+into models/ on first run, ~39MB, not bundled in git), separation (harmonic/percussive source
 separation before correlation - exact lag on synthetic test), gyro
 (GoPro GPMF gyro/accel motion series; parser unverified on a real GoPro
 file), beat (tempo/beat-phase placement with file time), speaker
@@ -221,7 +234,7 @@ drift curve, shot-boundary series (PySceneDetect-style), OpenTimelineIO
 and ALE export, ffmpeg QC report (black/freeze/silence/LUFS/true-peak
 + colour stats), auto-editor-style silence cut list, synced SRT from
 transcripts, contact sheet at a common synced moment, duplicate-take
-detection. Heavy models (SyncNet, Demucs, pyannote, WhisperX,
+detection. Heavy models (SyncNet, Demucs, pyannote,
 MediaPipe, CLIP, DeepFilterNet) are detected if installed
 (optional_heavy_status) but never forced - no PyTorch drag-in.
 Series-rescue margin raised to 0.15 after periodic synthetic footage
@@ -229,9 +242,9 @@ false-placed a silent clip twice.
 
 ## v1.1 - heavy models forced
 
-start.command now installs requirements-heavy.txt on first run:
+The launchers now install the heavy models on first run:
 PyTorch, Demucs (vocal stem separation), pyannote.audio (diarisation,
-needs free HF_TOKEN + model terms accepted), WhisperX, MediaPipe
+needs free HF_TOKEN + model terms accepted), MediaPipe
 (pose/gesture series), OpenCLIP (scene-content embedding series),
 DeepFilterNet (denoise), SyncNet (lip-sync offset). Several GB and a
 long first run; model weights download on first use. If a package

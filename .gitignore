@@ -5,3 +5,6 @@ SyncingFeeling-output/
 *-output/
 .DS_Store
 models/*.onnx
+bin/
+native/target/
+SyncingFeeling.app

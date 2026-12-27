@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """SyncingFeeling local web UI. Binds 127.0.0.1 only; nothing leaves the machine."""
-import json, platform, subprocess, threading, webbrowser
+import json, mimetypes, platform, subprocess, threading, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
@@ -8,12 +8,26 @@ from urllib.parse import urlparse, parse_qs, unquote
 import syncingfeeling
 
 STATE = {"running": False, "log": [], "clips": None, "xml": None, "mc": None, "error": None, "stages": [], "aaf": None}
+LOCK = threading.Lock()          # guards STATE / OBJECTS
+ACTION_LOCK = threading.Lock()   # one nudge/action at a time (status stays live)
+# Exactly the opts keys the PAGE payload sends. Anything else (reference_file,
+# path_map, forbidden_*, template, cache, ...) is rejected, not passed to run().
+ALLOWED_OPTS = {
+    "threshold", "accuracy", "order", "time_source", "wave_source",
+    "unsynced_mode", "preset", "ignore_hours", "smartswitch",
+    "export_otio_file", "export_ale_file", "qc", "silence_cut_list",
+    "contact", "label_mode", "last_try", "join_spanned_clips", "takes",
+    "remove_common_gaps", "trim_recorder", "replace_audio",
+    "replaced_compounds", "storyline", "bake", "drift_render",
+    "export_aaf_file", "prefer_proxies", "metadata", "trim_heads_tails",
+    "delete_short", "name_prefix", "export_edl_file", "methods",
+    "locked_tracks", "track_settings"}
 OBJECTS = {"clips": [], "out": None, "fps": None, "correct_drift": False,
            "undo": [], "redo": [], "forbidden_pairs": [], "forbidden_shifts": {},
            "folder": None, "opts": {}}
 PORT = 8791
 
-PAGE = """<!doctype html><html><head><meta charset=utf-8>
+PAGE = r"""<!doctype html><html><head><meta charset=utf-8>
 <title>SyncingFeeling</title><meta name=viewport content="width=device-width,initial-scale=1">
 <style>
 body{background:#14100d;color:#f3e9dc;font:16px/1.5 -apple-system,system-ui,sans-serif;
@@ -193,27 +207,31 @@ one synced timeline, each folder becoming a camera row.</div>
 <script>
 const $=id=>document.getElementById(id);
 async function pick(id){const multi=id==='folder';
+ try{
  const r=await fetch('/choose?multi='+(multi?1:0)+'&prompt='+
   encodeURIComponent(multi?'Choose shoot folder(s)':'Choose the output folder'));
  const d=await r.json();
  if(d.paths&&d.paths.length){const el=$(id);
   const NL=String.fromCharCode(10);el.value=multi&&el.value.trim()?el.value.trim()+NL+d.paths.join(NL):d.paths.join(NL);}
- else if(d.error)alert(d.error);}
+ else if(d.error)alert(d.error);
+ }catch(e){alert('Folder picker failed: '+e.message);}}
 $('choose').onclick=()=>pick('folder');
 $('chooseout').onclick=()=>pick('out');
 $('run').onclick=async()=>{
- const folders=$('folder').value.split(/[\\n;]+/).map(s=>s.trim()).filter(Boolean);
+ const folders=$('folder').value.split(/[\n;]+/).map(s=>s.trim()).filter(Boolean);
  if(!folders.length){alert('Pick a folder first');return;}
  const folder=folders.length===1?folders[0]:folders;
  $('run').disabled=true;$('result').style.display='none';
  $('logcard').style.display='block';$('log').textContent='Starting...';
- await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},
+ const thr=parseFloat($('threshold').value);
+ try{
+ const resp=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({folder,out:$('out').value.trim(),fps:$('fps').value,group:$('group').value,
    faces:$('faces').checked,drift:$('drift').checked,
    transcript:$('transcript').checked,tmodel:$('tmodel').value,
    cdrift:$('cdrift').checked,transcode:$('transcode').checked,
    fixfps:$('fixfps').checked,
-   opts:{threshold:parseFloat($('threshold').value),accuracy:parseInt($('accuracy').value),
+   opts:{threshold:Number.isFinite(thr)?Math.min(1,Math.max(0,thr)):0.08,accuracy:parseInt($('accuracy').value),
     order:$('order').value,time_source:$('timesource').value,
     wave_source:$('wavesource').value,unsynced_mode:$('unsynced').value,
     preset:$('preset').value,ignore_hours:$('ignorehours').checked,
@@ -243,19 +261,28 @@ $('run').onclick=async()=>{
     locked_tracks:$('locked').value.split(',').map(x=>x.trim()).filter(Boolean),
     track_settings:(()=>{try{return JSON.parse($('tracksettings').value||'{}')}catch(e){return{}}})()
    }})});
- poll();};
+ const rd=await resp.json().catch(()=>({}));
+ if(!resp.ok||rd.error)throw new Error(rd.error||('HTTP '+resp.status));
+ poll();
+ }catch(e){$('run').disabled=false;
+  $('log').textContent='Could not start: '+e.message;}};
 async function poll(){
+ try{
  const d=await (await fetch('/status')).json();
- $('log').textContent=d.log.join('\\n'); $('log').scrollTop=1e9;
+ $('log').textContent=d.log.join('\n'); $('log').scrollTop=1e9;
  if(d.running){setTimeout(poll,700);return;}
  $('run').disabled=false;
- if(d.error){$('log').textContent+='\\nERROR: '+d.error;return;}
- if(d.clips)show(d);}
+ if(d.error){$('log').textContent+='\nERROR: '+d.error;return;}
+ if(d.clips)show(d);
+ }catch(e){$('run').disabled=false;
+  $('log').textContent+='\nLost contact with SyncingFeeling: '+e.message;}}
 fetch('/status').then(r=>r.json()).then(d=>{
  if(d.clips){$('logcard').style.display='block';
-  $('log').textContent=d.log.join('\\n');show(d);}});
+  $('log').textContent=d.log.join('\n');show(d);}}).catch(()=>{});
 function esc(s){return s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+let CLIPS=[];
 function show(d){
+ CLIPS=d.clips;
  const end=Math.max(...d.clips.map(c=>c.offset+c.duration));
  let h='<h3 style="margin-top:0">Synced timeline</h3>';
  const groups=[...new Set(d.clips.map(c=>c.group))];
@@ -275,23 +302,27 @@ function show(d){
  h+='<table><tr><th>Group</th><th>Clip</th><th>Starts</th><th>Method</th><th>Confidence</th><th>Notes</th></tr>';
  d.clips.forEach((c,ci)=>{
   const cls=c.confidence>=0.7?'good':c.confidence>=0.4?'mid':'bad';
-  h+='<tr style="cursor:pointer" onclick="selectClip('+ci+')"><td>'+esc(c.group)+'</td><td>'+esc(c.name)+'</td><td>'+c.offset.toFixed(2)+'s</td><td>'+
+  h+='<tr data-group="'+esc(c.group)+'" style="cursor:pointer" onclick="selectClip('+ci+')"><td>'+esc(c.group)+'</td><td>'+esc(c.name)+'</td><td>'+c.offset.toFixed(2)+'s</td><td>'+
      c.method+'</td><td class='+cls+'>'+Math.round(c.confidence*100)+'%</td><td>'+
      esc(c.notes.join('; '))+'</td></tr>';});
 
  $('result').innerHTML=h+'</table>';$('result').style.display='block';
  if(d.stages&&d.stages.length>1)
   $('stages').innerHTML='Stage: '+d.stages.map((s,i)=>
-   '<button class=ghost onclick="act(\\'stage\\','+i+')">'+esc(s.name)+
+   '<button class=ghost onclick="act(\'stage\','+i+')">'+esc(s.name)+
    ' ('+s.placed+')</button>').join(' ');
  if(window.Notification&&Notification.permission==='granted')
   new Notification('SyncingFeeling done',{body:d.clips.length+' clips synced'});}
 let SEL=null,PEAKS=null;
 async function selectClip(i){
- SEL=i;const d=await (await fetch('/peaks?i='+i)).json();PEAKS=d;
+ SEL=i;let d;
+ try{d=await (await fetch('/peaks?i='+i)).json();}
+ catch(e){alert('Could not load clip: '+e.message);return;}
+ if(d.error){alert(d.error);return;}
+ PEAKS=d;
  $('verify').style.display='block';
  $('vname').textContent=d.name+'  vs reference '+d.ref_name;
- $('player').src='/media?i='+i; $('player').muted=$('mute').checked;
+ $('player').src='/media?i='+i; $('player').muted=$('mute').checked&&!$('solo').checked;
  $('thumbs').innerHTML=[0,0.25,0.5,0.75].map(f=>
   '<img src="/thumb?i='+i+'&f='+f+'" style="width:150px;border-radius:7px">').join('');
  $('voff').textContent='offset '+d.offset.toFixed(3)+'s';
@@ -312,37 +343,69 @@ function drawWave(){
  ctx.strokeStyle='#8a2b3a';ctx.beginPath();
  ctx.moveTo(X(PEAKS.offset),0);ctx.lineTo(X(PEAKS.offset),H);ctx.stroke();}
 async function act(kind,arg){
+ try{
  const r=await (await fetch('/action',{method:'POST',
   headers:{'Content-Type':'application/json'},
   body:JSON.stringify({kind,i:SEL,arg})})).json();
  if(r.error){alert(r.error);return;}
  const d=await (await fetch('/status')).json();show(d);
- if(SEL!==null&&d.clips[SEL])selectClip(SEL);}
+ if(SEL!==null&&d.clips&&d.clips[SEL])selectClip(SEL);
+ }catch(e){alert('Action failed: '+e.message);$('run').disabled=false;}}
 function nextUnsynced(){
- const rows=[...document.querySelectorAll('#result table tr')];
  fetch('/status').then(r=>r.json()).then(d=>{
-  const i=d.clips.findIndex((c,k)=>k>(SEL||0)&&c.label!=='synced');
-  if(i>=0)selectClip(i);});}
+  if(!d.clips||!d.clips.length)return;
+  const start=SEL===null?0:SEL+1;  // wraps: after the last, index 0 again
+  let i=d.clips.findIndex((c,k)=>k>=start&&c.label!=='synced');
+  if(i<0)i=d.clips.findIndex((c,k)=>k<start&&c.label!=='synced');
+  if(i>=0)selectClip(i);
+ }).catch(e=>alert('Could not check status: '+e.message));}
+$('solo').onchange=()=>{
+ const on=$('solo').checked, g=(SEL!==null&&CLIPS[SEL])?CLIPS[SEL].group:null;
+ document.querySelectorAll('#result table tr[data-group]').forEach(tr=>{
+  tr.style.display=(!on||g===null||tr.dataset.group===g)?'':'none';});
+ $('player').muted=$('mute').checked&&!on;};
+$('mute').onchange=()=>{$('player').muted=$('mute').checked&&!$('solo').checked;};
 $('theme').onclick=()=>{document.body.style.filter=
  document.body.style.filter?'':'invert(1) hue-rotate(180deg)';};
 const I18N={es:{run:'Sincronizar'},tl:{run:'I-sync'},en:{run:'Sync it'}};
 $('lang').onchange=e=>{$('run').textContent=I18N[e.target.value].run;};
 fetch('/history').then(r=>r.json()).then(h=>{
- if(h.length)$('history').textContent='Last: '+h[h.length-1].folder+' '+h[h.length-1].when;});
+ if(h.length)$('history').textContent='Last: '+h[h.length-1].folder+' '+h[h.length-1].when;}).catch(()=>{});
 if(window.Notification&&Notification.permission==='default')
  Notification.requestPermission();
 async function nudge(d){
  if(SEL===null)return;
+ try{
  const r=await (await fetch('/nudge',{method:'POST',
   headers:{'Content-Type':'application/json'},
   body:JSON.stringify({i:SEL,delta:d})})).json();
+ if(r.error){alert(r.error);return;}
  PEAKS.offset=r.offset;$('voff').textContent='offset '+r.offset.toFixed(3)+'s (XML re-exported)';
- drawWave();}
+ drawWave();
+ }catch(e){alert('Nudge failed: '+e.message);}}
 </script></body></html>"""
 
 
+def _clear_run_state():
+    """Drop every trace of the previous run. Caller holds LOCK (or is worker)."""
+    STATE.update(log=[], clips=None, xml=None, mc=None, aaf=None,
+                 error=None, stages=[])
+    OBJECTS.update(clips=[], out=None, fps=None, correct_drift=False,
+                   undo=[], redo=[], forbidden_pairs=[],
+                   forbidden_shifts={}, folder=None, opts={})
+
+
+def _log(msg):
+    with LOCK:
+        STATE["log"].append(str(msg))
+
+
 def worker(folder, out, fps, group, faces, drift, transcript=False, tmodel='small', cdrift=False, transcode=False, fixfps=False, opts=None):
-    STATE.update(running=True, log=[], clips=None, xml=None, error=None)
+    # running was already set synchronously by the /run handler before the
+    # thread started; set it again so a direct call is still safe.
+    with LOCK:
+        STATE["running"] = True
+        _clear_run_state()
     try:
         opts = dict(opts or {})
         wave = opts.pop("wave_source", "all")
@@ -357,35 +420,49 @@ def worker(folder, out, fps, group, faces, drift, transcript=False, tmodel='smal
             transcript_model=tmodel, correct_drift=cdrift,
             transcode_silly=transcode, fix_fps=fixfps,
             group_mode=group, stages_out=stages,
-            progress=lambda m: STATE["log"].append(str(m)), **opts)
-        STATE["stages"] = stages
-        OBJECTS.update(folder=folder, opts=opts, undo=[], redo=[],
-                       forbidden_pairs=[], forbidden_shifts={})
+            progress=_log, **opts)
         ordered = sorted(clips, key=lambda c: (c.group, c.offset))
-        OBJECTS.update(clips=ordered, out=str(Path(xml).parent),
-                       fps=float(fps) if fps else None, correct_drift=cdrift)
-        STATE["clips"] = [c.public() for c in ordered]
-        STATE["xml"] = str(xml)
-        STATE["mc"] = str(Path(xml).with_name(Path(xml).stem + "-multicam.fcpxml"))
-        aaf = Path(xml).with_suffix(".aaf")
-        STATE["aaf"] = str(aaf) if aaf.exists() else None
+        # Core stages are keyed by full path (duplicate names safe).
+        path_stages = stages
+        with LOCK:
+            STATE["stages"] = path_stages
+            OBJECTS.update(folder=folder, opts=opts, undo=[], redo=[],
+                           forbidden_pairs=[], forbidden_shifts={},
+                           clips=ordered, out=str(Path(xml).parent),
+                           fps=float(fps) if fps else None,
+                           correct_drift=cdrift)
+            STATE["clips"] = [c.public() for c in ordered]
+            STATE["xml"] = str(xml)
+            STATE["mc"] = str(Path(xml).with_name(Path(xml).stem + "-multicam.fcpxml"))
+            aaf = Path(xml).with_suffix(".aaf")
+            STATE["aaf"] = str(aaf) if aaf.exists() else None
     except Exception as e:                       # surfaced in UI, not swallowed
-        STATE["error"] = str(e)
-    STATE["running"] = False
+        with LOCK:
+            STATE["error"] = str(e)
+    finally:
+        with LOCK:
+            STATE["running"] = False
 
 
 def _snapshot():
-    return [(c.name, c.offset, c.method, c.label) for c in OBJECTS["clips"]]
+    # Keyed by full path: duplicate clip names (C0001.MP4 on two cameras)
+    # must not collapse into one entry.
+    return [(c.path, c.offset, c.method, c.label) for c in OBJECTS["clips"]]
 
 
 def _restore(snap):
-    by_name = {c.name: c for c in OBJECTS["clips"]}
-    OBJECTS["clips"] = [by_name[n] for n, *_ in snap if n in by_name]
-    for name, offset, method, label in snap:
-        if name in by_name:
-            by_name[name].offset = offset
-            by_name[name].method = method
-            by_name[name].label = label
+    by_path = {}
+    for c in OBJECTS["clips"]:
+        by_path.setdefault(c.path, []).append(c)
+    restored = []
+    for path, offset, method, label in snap:
+        queue = by_path.get(path)
+        if not queue:
+            continue
+        c = queue.pop(0)
+        c.offset, c.method, c.label = offset, method, label
+        restored.append(c)
+    OBJECTS["clips"] = restored
 
 
 def _reexport():
@@ -399,15 +476,18 @@ def _reexport():
     syncingfeeling.export_fcpxml_multicam(clips, mc, fps=OBJECTS["fps"],
                                     name=mc.stem)
     syncingfeeling.write_reports(clips, OBJECTS["out"], xml.stem)
-    STATE["clips"] = [c.public() for c in clips]
+    with LOCK:
+        STATE["clips"] = [c.public() for c in clips]
 
 
 def do_action(kind, i, arg):
     clips = OBJECTS["clips"]
     if kind == "report":
         log_path = Path(OBJECTS["out"] or ".") / "syncingfeeling-report.txt"
-        log_path.write_text("\n".join(STATE["log"]) + "\n\n" +
-                            json.dumps(STATE["clips"], indent=2, default=str))
+        with LOCK:
+            log_lines, pub = list(STATE["log"]), STATE["clips"]
+        log_path.write_text("\n".join(log_lines) + "\n\n" +
+                            json.dumps(pub, indent=2, default=str))
         return {"ok": True, "note": str(log_path)}
     if kind == "reset-settings":
         syncingfeeling.SETTINGS_FILE.unlink(missing_ok=True)
@@ -434,18 +514,28 @@ def do_action(kind, i, arg):
         _reexport()
         return {"ok": True}
     if kind == "stage":
-        stages = STATE.get("stages") or []
-        if arg is None or not (0 <= int(arg) < len(stages)):
+        with LOCK:
+            stages = list(STATE.get("stages") or [])
+        try:
+            idx = int(arg)
+        except (TypeError, ValueError):
+            return {"error": "No such stage"}
+        if not (0 <= idx < len(stages)):
             return {"error": "No such stage"}
         OBJECTS["undo"].append(_snapshot())
+        offsets = stages[idx].get("offsets", {})   # keyed by full path
         for c in clips:
-            if c.name in stages[int(arg)]["offsets"]:
-                c.offset = stages[int(arg)]["offsets"][c.name]
+            if c.path in offsets:
+                c.offset = offsets[c.path]
         _reexport()
         return {"ok": True}
-    if i is None or not (0 <= int(i) < len(clips)):
+    try:
+        i = int(i)
+    except (TypeError, ValueError):
         return {"error": "Select a clip first"}
-    c = clips[int(i)]
+    if not (0 <= i < len(clips)):
+        return {"error": "Select a clip first"}
+    c = clips[i]
     OBJECTS["undo"].append(_snapshot())
     OBJECTS["redo"] = []
     if kind == "delete":
@@ -459,16 +549,17 @@ def do_action(kind, i, arg):
     if kind in ("wrong-pair", "wrong-shift"):
         ref = next((x for x in clips if x.method == "reference"), clips[0])
         if kind == "wrong-pair":
-            OBJECTS["forbidden_pairs"].append((ref.name, c.name))
+            OBJECTS["forbidden_pairs"].append((ref.path, c.path))
         else:
-            OBJECTS["forbidden_shifts"].setdefault(c.name, []).append(c.offset)
+            OBJECTS["forbidden_shifts"].setdefault(c.path, []).append(c.offset)
         for x in clips:
             x.notes = [n for n in x.notes if "cycle check" not in n]
             x.method, x.confidence = "unplaced", 0.0
-        syncingfeeling.align(clips, faces=False,
-                       forbidden_pairs=OBJECTS["forbidden_pairs"],
-                       forbidden_shifts=OBJECTS["forbidden_shifts"],
-                       progress=lambda m: STATE["log"].append(str(m)))
+        syncingfeeling.align(
+            clips, faces=False,
+            forbidden_pairs=OBJECTS["forbidden_pairs"],
+            forbidden_shifts=OBJECTS["forbidden_shifts"],
+            progress=_log)
         _reexport()
         return {"ok": True, "offset": c.offset}
     return {"error": f"Unknown action {kind}"}
@@ -478,9 +569,9 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def send_json(self, obj):
+    def send_json(self, obj, status=200):
         body = json.dumps(obj).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -494,6 +585,30 @@ class Handler(BaseHTTPRequestHandler):
         if origin and not origin.startswith(("http://127.0.0.1", "http://localhost")):
             return False
         return True
+
+    def _read_json(self):
+        """Parsed JSON object body, or raise ValueError with a UI message."""
+        raw_len = self.headers.get("Content-Length")
+        try:
+            length = int(raw_len)
+        except (TypeError, ValueError):
+            raise ValueError("Missing or invalid Content-Length")
+        if length < 0 or length > 10_000_000:
+            raise ValueError("Request body too large")
+        try:
+            d = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            raise ValueError("Invalid JSON body")
+        if not isinstance(d, dict):
+            raise ValueError("JSON body must be an object")
+        return d
+
+    @staticmethod
+    def _int_param(q, key, default=0):
+        try:
+            return int(q.get(key, [str(default)])[0])
+        except (TypeError, ValueError):
+            return None
 
     def do_GET(self):
         if not self._local_ok():
@@ -541,8 +656,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"paths": paths} if r.returncode == 0 and paths
                            else {"error": "No folder chosen."})
         elif u.path == "/peaks":
-            i = int(parse_qs(u.query).get("i", ["0"])[0])
-            clips = OBJECTS["clips"]
+            i = self._int_param(parse_qs(u.query), "i")
+            clips = list(OBJECTS["clips"])
+            if i is None:
+                return self.send_json({"error": "Bad clip index"}, 400)
             if not (0 <= i < len(clips)):
                 return self.send_error(404)
             ref = next((c for c in clips if c.method == "reference"), clips[0])
@@ -556,13 +673,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(syncingfeeling.load_settings().get("export_history", []))
         elif u.path == "/thumb":
             q = parse_qs(u.query)
-            i, frac = int(q.get("i", ["0"])[0]), float(q.get("f", ["0"])[0])
-            clips = OBJECTS["clips"]
+            i = self._int_param(q, "i")
+            try:
+                frac = float(q.get("f", ["0"])[0])
+            except ValueError:
+                frac = None
+            clips = list(OBJECTS["clips"])
+            if i is None or frac is None:
+                return self.send_json({"error": "Bad thumbnail parameters"}, 400)
             if not (0 <= i < len(clips)):
                 return self.send_error(404)
             c = clips[i]
             r = subprocess.run(
-                ["ffmpeg", "-v", "quiet", "-ss", str(c.duration * frac),
+                ["ffmpeg", "-v", "quiet", "-ss", str(c.duration * min(1.0, max(0.0, frac))),
                  "-i", c.path, "-frames:v", "1", "-vf", "scale=300:-2",
                  "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
                 capture_output=True)
@@ -574,42 +697,100 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(r.stdout)
         elif u.path == "/media":
-            i = int(parse_qs(u.query).get("i", ["0"])[0])
-            clips = OBJECTS["clips"]
+            i = self._int_param(parse_qs(u.query), "i")
+            clips = list(OBJECTS["clips"])
+            if i is None:
+                return self.send_json({"error": "Bad clip index"}, 400)
             if not (0 <= i < len(clips)):
                 return self.send_error(404)
             f = Path(clips[i].path)
             if not f.exists():
                 return self.send_error(404)
             size = f.stat().st_size
-            rng = self.headers.get("Range", "")
-            start, end = 0, size - 1
-            if rng.startswith("bytes="):
-                a, _, b = rng[6:].partition("-")
-                start = int(a or 0)
-                end = int(b) if b else size - 1
-            self.send_response(206 if rng else 200)
-            self.send_header("Content-Type", "video/mp4")
+            ctype = {".mp4": "video/mp4", ".m4v": "video/mp4",
+                     ".mov": "video/quicktime", ".webm": "video/webm",
+                     ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
+                     ".mts": "video/mp2t", ".m2ts": "video/mp2t",
+                     ".ts": "video/mp2t", ".mxf": "application/mxf",
+                     ".mp3": "audio/mpeg", ".wav": "audio/wav",
+                     ".wave": "audio/wav", ".m4a": "audio/mp4",
+                     ".aac": "audio/aac", ".flac": "audio/flac",
+                     ".aif": "audio/aiff", ".aiff": "audio/aiff",
+                     }.get(f.suffix.lower()) or \
+                mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+            rng = (self.headers.get("Range") or "").strip()
+            start, end, partial = 0, size - 1, False
+            if rng:
+                def unsatisfiable():
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                if size == 0 or not rng.startswith("bytes=") or "," in rng:
+                    return unsatisfiable()
+                a, sep, b = rng[6:].strip().partition("-")
+                if not sep:
+                    return unsatisfiable()
+                a, b = a.strip(), b.strip()
+                try:
+                    if not a:            # suffix range: last N bytes
+                        n = int(b)
+                        if n <= 0:
+                            return unsatisfiable()
+                        start, end = max(0, size - n), size - 1
+                    else:
+                        start = int(a)
+                        end = int(b) if b else size - 1
+                except ValueError:
+                    return unsatisfiable()
+                if start < 0 or start >= size or end < start:
+                    return unsatisfiable()
+                end = min(end, size - 1)   # clamp past-EOF end
+                partial = True
+            length = max(0, end - start + 1) if size else 0
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", ctype)
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.send_header("Content-Length", str(end - start + 1))
+            if partial:
+                self.send_header("Content-Range",
+                                 f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(length))
             self.end_headers()
-            with open(f, "rb") as fh:
-                fh.seek(start)
-                self.wfile.write(fh.read(end - start + 1))
+            remaining = length
+            try:
+                with open(f, "rb") as fh:
+                    fh.seek(start)
+                    while remaining > 0:      # stream, never whole file in RAM
+                        chunk = fh.read(min(256 * 1024, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         elif u.path == "/syncbin":
-            t = float(parse_qs(u.query).get("t", ["0"])[0])
+            try:
+                t = float(parse_qs(u.query).get("t", ["0"])[0])
+            except ValueError:
+                return self.send_json({"error": "Bad t parameter"}, 400)
             rolling = [{"name": c.name, "row": c.row,
                         "into_clip_s": round(t - c.offset, 2)}
                        for c in OBJECTS.get("clips", [])
                        if c.offset <= t < c.offset + c.duration]
             self.send_json({"t": t, "rolling": rolling})
         elif u.path == "/status":
-            self.send_json(STATE)
+            with LOCK:
+                snap = {**STATE, "log": list(STATE["log"]),
+                        "clips": list(STATE["clips"]) if STATE["clips"] else None,
+                        "stages": [{**st, "offsets": dict(st.get("offsets", {}))}
+                                   for st in STATE["stages"]]}
+            self.send_json(snap)
         elif u.path == "/download":
             f = Path(unquote(parse_qs(u.query).get("f", [""])[0]))
+            with LOCK:
+                produced = (STATE["xml"], STATE.get("mc"), STATE.get("aaf"))
             # only serve files this run produced
-            if str(f) in (STATE["xml"], STATE.get("mc"), STATE.get("aaf")) and f.exists():
+            if str(f) in produced and f.exists():
                 body = f.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/xml")
@@ -626,39 +807,88 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._local_ok():
             return self.send_error(403)
-        if urlparse(self.path).path == "/action":
-            d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        path = urlparse(self.path).path
+        if path not in ("/action", "/nudge", "/run"):
+            return self.send_json({"error": "Unknown endpoint"}, 404)
+        try:
+            d = self._read_json()
+        except ValueError as e:
+            return self.send_json({"error": str(e)}, 400)
+        if path in ("/action", "/nudge"):
+            with LOCK:
+                running = STATE["running"]
+            if running:
+                return self.send_json(
+                    {"error": "A sync is running - wait for it to finish"}, 409)
+            if not ACTION_LOCK.acquire(blocking=False):
+                return self.send_json({"error": "Another action is in progress"}, 409)
             try:
-                return self.send_json(do_action(d.get("kind"), d.get("i"),
-                                                d.get("arg")))
+                if path == "/action":
+                    return self.send_json(do_action(d.get("kind"), d.get("i"),
+                                                    d.get("arg")))
+                clips = list(OBJECTS["clips"])
+                try:
+                    c = clips[int(d["i"])]
+                    delta = float(d["delta"])
+                except (KeyError, TypeError, ValueError, IndexError):
+                    return self.send_json({"error": "Bad nudge parameters"}, 400)
+                with LOCK:
+                    xml_path = STATE["xml"]
+                if not xml_path:
+                    return self.send_json({"error": "Nothing synced yet"}, 409)
+                c.offset = max(0.0, c.offset + delta)
+                if "manual nudge" not in " ".join(c.notes):
+                    c.notes.append("manual nudge in verify UI")
+                xml = Path(xml_path)
+                syncingfeeling.export_xml(clips, xml, fps=OBJECTS["fps"],
+                                    name=xml.stem.replace("syncingfeeling-", "SyncingFeeling "),
+                                    correct_drift=OBJECTS["correct_drift"])
+                syncingfeeling.write_reports(clips, OBJECTS["out"], xml.stem)
+                with LOCK:
+                    OBJECTS["clips"] = clips
+                    STATE["clips"] = [x.public() for x in clips]
+                return self.send_json({"offset": c.offset})
             except Exception as e:
-                return self.send_json({"error": str(e)})
-        if urlparse(self.path).path == "/nudge":
-            d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            clips = OBJECTS["clips"]
-            c = clips[int(d["i"])]
-            c.offset = max(0.0, c.offset + float(d["delta"]))
-            if "manual nudge" not in " ".join(c.notes):
-                c.notes.append("manual nudge in verify UI")
-            xml = Path(STATE["xml"])
-            syncingfeeling.export_xml(clips, xml, fps=OBJECTS["fps"],
-                                name=xml.stem.replace("syncingfeeling-", "SyncingFeeling "),
-                                correct_drift=OBJECTS["correct_drift"])
-            syncingfeeling.write_reports(clips, OBJECTS["out"],
-                                   xml.stem)
-            STATE["clips"] = [x.public() for x in clips]
-            return self.send_json({"offset": c.offset})
-        if urlparse(self.path).path != "/run" or STATE["running"]:
-            return self.send_json({"ok": False})
-        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        threading.Thread(target=worker, daemon=True, args=(
-            d["folder"], d.get("out"), d.get("fps"), d.get("group", "auto"),
-            bool(d.get("faces")), bool(d.get("drift")),
-            bool(d.get("transcript")), d.get("tmodel", "small"),
-            bool(d.get("cdrift")), bool(d.get("transcode")),
-            bool(d.get("fixfps")), d.get("opts"))).start()
+                return self.send_json({"error": str(e)}, 500)
+            finally:
+                ACTION_LOCK.release()
+        # /run
+        folder = d.get("folder")
+        if not folder or not isinstance(folder, (str, list)):
+            return self.send_json({"error": "Pick a folder first"}, 400)
+        opts = d.get("opts") or {}
+        if not isinstance(opts, dict):
+            return self.send_json({"error": "opts must be an object"}, 400)
+        unknown = sorted(set(opts) - ALLOWED_OPTS)
+        if unknown:
+            return self.send_json(
+                {"error": "Unknown option(s): " + ", ".join(unknown)}, 400)
+        fps = d.get("fps")
+        if fps not in (None, ""):
+            try:
+                float(fps)
+            except (TypeError, ValueError):
+                return self.send_json({"error": "Bad fps"}, 400)
+        with LOCK:
+            if STATE["running"]:
+                return self.send_json({"error": "A sync is already running"}, 409)
+            # Claim the run synchronously, before the thread starts, and
+            # clear stale results so /status never shows the previous run.
+            STATE["running"] = True
+            _clear_run_state()
+        try:
+            threading.Thread(target=worker, daemon=True, args=(
+                folder, d.get("out"), fps, d.get("group", "auto"),
+                bool(d.get("faces")), bool(d.get("drift")),
+                bool(d.get("transcript")), d.get("tmodel", "small"),
+                bool(d.get("cdrift")), bool(d.get("transcode")),
+                bool(d.get("fixfps")), opts)).start()
+        except Exception as e:
+            with LOCK:
+                STATE["running"] = False
+                STATE["error"] = str(e)
+            return self.send_json({"error": str(e)}, 500)
         self.send_json({"ok": True})
-
 
 if __name__ == "__main__":
     url = f"http://127.0.0.1:{PORT}"

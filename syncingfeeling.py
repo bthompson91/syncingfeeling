@@ -21,13 +21,13 @@ reported. Output is FCP7 XML (xmeml v5), which Resolve and Premiere import
 as a timeline with one track per camera/recorder group, plus JSON + CSV
 reports. Low-confidence clips get timeline markers instead of failing quietly.
 """
-import argparse, csv, hashlib, json, math, os, re, shutil, subprocess, sys, time
+import argparse, csv, hashlib, json, math, os, re, shutil, subprocess, sys, threading, time, uuid
 
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 # bundled ffmpeg/ffprobe in ./bin win over a missing system install
 _bin = Path(__file__).resolve().parent / "bin"
@@ -50,6 +50,56 @@ BANDS = 16
 
 def log(msg):
     print(msg, flush=True)
+
+
+def visible_dur(c):
+    """Seconds of c actually shown: duration minus trims, never negative."""
+    end = c.trim_out if c.trim_out and c.trim_out > c.trim_in else c.duration
+    return max(0.0, min(end, c.duration) - max(0.0, c.trim_in))
+
+
+def xml_clean(text):
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", str(text))
+
+
+def run_ffmpeg(cmd, timeout=3600):
+    """subprocess.run wrapper: timeout, stderr tail on failure."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log(f"ffmpeg timed out: {' '.join(map(str, cmd[:6]))}...")
+        return None
+    if r.returncode != 0:
+        tail = r.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        log("ffmpeg failed: " + " | ".join(tail))
+    return r
+
+
+def hashed_dest(out_dir, c, suffix, settings=""):
+    """Collision/stale-proof output path for derived media."""
+    try:
+        st = os.stat(c.path)
+        sig = f"{c.path}|{st.st_mtime}|{st.st_size}|{settings}"
+    except OSError:
+        sig = f"{c.path}|{settings}"
+    h = hashlib.sha1(sig.encode()).hexdigest()[:10]
+    return Path(out_dir) / f"{Path(c.name).stem}-{h}{suffix}"
+
+
+def atomic_ffmpeg(cmd, dest, timeout=3600):
+    """Run ffmpeg writing to temp beside dest, rename on success+nonempty."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    tmp = dest.with_name(dest.stem + f".tmp{uuid.uuid4().hex[:8]}" + dest.suffix)
+    cmd = [str(tmp) if x == "{OUT}" else x for x in cmd]
+    r = run_ffmpeg(cmd, timeout=timeout)
+    if r is not None and r.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+        os.replace(tmp, dest)
+        return dest
+    tmp.unlink(missing_ok=True)
+    return None
 
 
 # ---------------------------------------------------------------- probing
@@ -102,12 +152,17 @@ class Clip:
     order_key: float = 0.0
     _peaks: object = field(default=None, repr=False)
     _rms: float = field(default=0.0, repr=False)
+    start_time: float = 0.0   # container stream start offset
+
+    def __post_init__(self):
+        self._lock = threading.Lock()
 
     def public(self):
         d = asdict(self)
         for k in list(d):
             if k.startswith("_"):
                 del d[k]
+        d.pop("_lock", None)
         return d
 
 
@@ -133,16 +188,19 @@ def _filename_time(name):
         return 0.0
     try:
         dt = datetime(*[int(x) for x in m.groups()])
-        return dt.replace(tzinfo=timezone.utc).timestamp()
+        return dt.astimezone().timestamp()  # camera clock is local
     except ValueError:
         return 0.0
 
 
 def probe(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-print_format", "json",
-         "-show_format", "-show_streams", str(path)],
-        capture_output=True, text=True)
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_format", "-show_streams", str(path)],
+            capture_output=True, text=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if out.returncode != 0:
         return None
     try:
@@ -158,14 +216,22 @@ def probe(path):
         c.duration = 0.0
     if not math.isfinite(c.duration):
         c.duration = 0.0
+    seen_v = seen_a = False
     for st in info.get("streams", []):
         stags = {k.lower(): v for k, v in st.get("tags", {}).items()}
         tags = {**stags, **tags}
         if st.get("codec_type") == "video" and st.get("width"):
             # skip attached pics (album art in mp3/m4a)
-            if st.get("disposition", {}).get("attached_pic"):
+            if st.get("disposition", {}).get("attached_pic") or seen_v:
                 continue
+            seen_v = True
             c.has_video = True
+            try:
+                c.start_time = float(st.get("start_time") or 0)
+            except ValueError:
+                c.start_time = 0.0
+            if not math.isfinite(c.start_time):
+                c.start_time = 0.0
             c.codec = st.get("codec_name", "")
             c.pix_fmt = st.get("pix_fmt", "")
             c.interlaced = st.get("field_order", "progressive") not in ("progressive", "unknown")
@@ -181,14 +247,24 @@ def probe(path):
             if c.fps and r_fps and abs(c.fps - r_fps) / r_fps > 0.02:
                 c.vfr = True
             if not c.duration:
-                c.duration = float(st.get("duration") or 0)
-        elif st.get("codec_type") == "audio":
+                try:
+                    c.duration = float(st.get("duration") or 0)
+                except ValueError:
+                    pass
+        elif st.get("codec_type") == "audio" and not seen_a:
+            seen_a = True
             c.has_audio = True
             c.acodec = st.get("codec_name", "")
-            c.channels = max(c.channels, int(st.get("channels") or 0))
-            c.samplerate = max(c.samplerate, int(st.get("sample_rate") or 0))
+            try:
+                c.channels = int(st.get("channels") or 0)
+                c.samplerate = int(st.get("sample_rate") or 0)
+            except ValueError:
+                pass
             if not c.duration:
-                c.duration = float(st.get("duration") or 0)
+                try:
+                    c.duration = float(st.get("duration") or 0)
+                except ValueError:
+                    pass
     c.tags = {k: str(v)[:200] for k, v in tags.items()}
     c.timecode = tags.get("timecode", "") or tags.get("ixml_timecode", "")
     c.camera = (tags.get("camera_angle") or tags.get("camera_name")
@@ -205,7 +281,7 @@ def probe(path):
                            or tags.get("gps_timestamp", "")
                            or tags.get("datetimeoriginal", ""))
     created = _parse_time(tags.get("creation_time", ""))
-    if gps_time and ("gps" in str(tags) or "quicktime.creationdate" in tags):
+    if gps_time and ("gps_timestamp" in tags or "com.apple.quicktime.creationdate" in tags):
         sub = tags.get("subsectimeoriginal", "0")
         try:
             gps_time += float("0." + str(sub).strip())
@@ -220,8 +296,15 @@ def probe(path):
         # mtime is roughly record END for camera files; copied files lie.
         c.created = os.path.getmtime(path) - c.duration
         c.created_source = "mtime"
+    if abs(c.start_time) > 0.001:
+        c.notes.append(f"container start_time {c.start_time:.3f}s")
+        c.created -= c.start_time
     if Path(path).suffix.lower() in AUDIO_ONLY_EXTS:
         c.has_video = False
+    if not math.isfinite(c.duration) or not math.isfinite(c.fps):
+        return None
+    if c.fps < 0 or c.fps > 1000:
+        c.fps = 0.0
     return c if c.duration > 0.2 else None
 
 
@@ -251,7 +334,7 @@ def detect_spanned(clips):
         if m and int(m.group(2)) > 0:
             groups.setdefault(("part", m.group(1), c.group), []).append(
                 (int(m.group(2)), c))
-    return {k: [c for _, c in sorted(v)] for k, v in groups.items() if len(v) > 1}
+    return {k: [c for _, c in sorted(v, key=lambda t: (t[0], t[1].path))] for k, v in groups.items() if len(v) > 1}
 
 
 def scan(root, group_mode="auto", omit_exts=(), prefer_proxies=False,
@@ -262,11 +345,14 @@ def scan(root, group_mode="auto", omit_exts=(), prefer_proxies=False,
              if p.is_file() and p.suffix.lower() in MEDIA_EXTS - omit
              and not p.name.startswith(".")
              and "proxy" not in p.parent.name.lower()]
-    clips = []
-    for p in files:
-        c = probe(p)
-        if c:
-            clips.append(c)
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    def _safe(p):
+        try:
+            return probe(p)
+        except Exception:
+            return None
+    with _TPE(max_workers=8) as pool:
+        clips = [c for c in pool.map(_safe, files) if c]
     if not clips:
         return clips
     subdirs = {Path(c.path).parent for c in clips}
@@ -291,6 +377,8 @@ def scan(root, group_mode="auto", omit_exts=(), prefer_proxies=False,
                 if c.has_video:
                     cam_n += 1
                     label = c.camera or f"Cam{cam_n}"
+                    if label in sig_names.values():
+                        label = f"{label} ({cam_n})"
                     sig_names[sig] = label
                 else:
                     sig_names[sig] = "Recorder"
@@ -367,8 +455,9 @@ def _cache_file(clip, kind):
     if not CACHE_DIR:
         return None
     try:
-        st = os.stat(clip.proxy_path or clip.path)
-        key = hashlib.sha1(f"{clip.path}|{st.st_mtime}|{st.st_size}|"
+        src = clip.proxy_path or clip.path
+        st = os.stat(src)
+        key = hashlib.sha1(f"v2|{src}|{st.st_mtime}|{st.st_size}|"
                            f"{clip.wave_source}|{kind}".encode()).hexdigest()
     except OSError:
         return None
@@ -384,15 +473,25 @@ def audio_features(clip):
     """
     if clip._feat is not None:
         return clip._feat
+    with clip._lock:
+        return _audio_features_locked(clip)
+
+
+def _audio_features_locked(clip):
+    if clip._feat is not None:
+        return clip._feat
     if not clip.has_audio:
         clip._feat = np.zeros((BANDS, 0), dtype=np.float32)
         return clip._feat
     cache = _cache_file(clip, "feat")
     if cache and cache.exists():
         try:
-            clip._feat = np.nan_to_num(np.load(cache)["feat"])
-            clip._rms = float(np.load(cache)["rms"])
-            return clip._feat
+            with np.load(cache) as z:
+                feat = np.nan_to_num(z["feat"])
+                rms = float(z["rms"])
+            if feat.ndim == 2 and feat.shape[0] == BANDS:
+                clip._feat, clip._rms = feat, rms
+                return clip._feat
         except Exception:
             pass
     src = clip.proxy_path or clip.path
@@ -410,11 +509,32 @@ def audio_features(clip):
     else:                                   # all / mix
         cmd += ["-ac", "1"]
     cmd += ["-ar", str(SR), "-f", "s16le", "-"]
-    proc = subprocess.run(cmd, capture_output=True)
-    raw = np.frombuffer(proc.stdout, dtype=np.int16)
-    clip._rms = float(np.sqrt(np.mean(raw.astype(np.float64) ** 2))) if len(raw) else 0.0
+    chunks, sumsq, total = [], 0.0, 0
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        while True:
+            buf = proc.stdout.read(1 << 20)
+            if not buf:
+                break
+            a = np.frombuffer(buf[:len(buf) // 2 * 2], dtype=np.int16)
+            chunks.append(a)
+            sumsq += float(np.sum(a.astype(np.float64) ** 2))
+            total += len(a)
+        proc.wait(timeout=3600)
+    except Exception:
+        proc.kill()
+    raw = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int16)
+    del chunks
+    clip._rms = float(math.sqrt(sumsq / total)) if total else 0.0
     if len(raw) < SR // 2 or clip._rms < 8:      # silence / no usable scratch audio
         clip._feat = np.zeros((BANDS, 0), dtype=np.float32)
+        if cache:
+            try:
+                tmp = cache.with_suffix(f".tmp{uuid.uuid4().hex[:8]}.npz")
+                np.savez_compressed(tmp, feat=clip._feat, rms=clip._rms)
+                os.replace(tmp, cache)
+            except Exception:
+                pass
         return clip._feat
     n_frames = 1 + (len(raw) - 200) // HOP
     feat = np.empty((BANDS, n_frames), dtype=np.float32)
@@ -429,11 +549,13 @@ def audio_features(clip):
     delta = np.zeros_like(feat)
     delta[:, 3:] = feat[:, 3:] - feat[:, :-3]
     delta = np.clip(delta, -2.0, 2.0)
-    mu, sd = delta.mean(axis=1, keepdims=True), delta.std(axis=1, keepdims=True) + 1e-6
+    mu, sd = delta.mean(axis=1, keepdims=True), np.maximum(delta.std(axis=1, keepdims=True), 0.05)
     clip._feat = np.nan_to_num((delta - mu) / sd).astype(np.float32)
     if cache:
         try:
-            np.savez_compressed(cache, feat=clip._feat, rms=clip._rms)
+            tmp = cache.with_suffix(f".tmp{uuid.uuid4().hex[:8]}.npz")
+            np.savez_compressed(tmp, feat=clip._feat, rms=clip._rms)
+            os.replace(tmp, cache)
         except Exception:
             pass
     return clip._feat
@@ -443,17 +565,17 @@ def _xcorr(a, b):
     """R[k] = sum_t a[t+k]*b[t] for k in [-(len(b)-1), len(a)-1]. Returns (R, k0)."""
     la, lb = a.shape[1], b.shape[1]
     n = 1 << int(math.ceil(math.log2(la + lb)))
+    A = np.fft.rfft(a, n, axis=1)
+    B = np.fft.rfft(b, n, axis=1)
+    full = np.fft.irfft(np.sum(np.conj(B) * A, axis=0), n)
     R = np.zeros(la + lb - 1, dtype=np.float64)
-    for band in range(a.shape[0]):
-        A = np.fft.rfft(a[band], n)
-        B = np.fft.rfft(b[band], n)
-        full = np.fft.irfft(np.conj(B) * A, n)
-        R[lb - 1:] += full[:la]
+    R[lb - 1:] += full[:la]
+    if lb > 1:
         R[:lb - 1] += full[n - (lb - 1):]
     return R, -(lb - 1)   # R[i] corresponds to lag k = i + k0 (frames)
 
 
-def _peaks(R, k0, la, lb, min_overlap, top=8):
+def _peaks(R, k0, la, lb, min_overlap, top=8, suppress_s=1.0, fps=FEAT_FPS):
     """Candidate lags with normalised score. Lag k frames = b starts k after a."""
     idx = np.arange(len(R))
     k = idx + k0
@@ -461,7 +583,7 @@ def _peaks(R, k0, la, lb, min_overlap, top=8):
     valid = overlap >= min_overlap
     if not valid.any():
         return []
-    score = np.where(valid, R / (np.maximum(overlap, 1) * BANDS), -np.inf)
+    score = np.where(valid, np.nan_to_num(R, nan=-np.inf) / (np.maximum(overlap, 1) * BANDS), -np.inf)
     out, work = [], score.copy()
     for _ in range(top):
         i = int(np.argmax(work))
@@ -476,10 +598,11 @@ def _peaks(R, k0, la, lb, min_overlap, top=8):
                 frac = float(np.clip(0.5 * (y0 - y2) / den, -1, 1))
             if not math.isfinite(frac):
                 frac = 0.0
-        out.append({"lag_s": (k[i] + frac) / FEAT_FPS,
+        out.append({"lag_s": (k[i] + frac) / fps,
                     "audio": float(score[i]),
-                    "overlap_s": float(overlap[i]) / FEAT_FPS})
-        lo, hi = max(0, i - 100), min(len(work), i + 101)   # suppress +-1 s
+                    "overlap_s": float(overlap[i]) / fps})
+        sup = max(1, int(suppress_s * fps))
+        lo, hi = max(0, i - sup), min(len(work), i + sup + 1)
         work[lo:hi] = -np.inf
     return out
 
@@ -493,6 +616,17 @@ def face_series(clip, fps=2.0):
     """
     if clip._face is not None:
         return clip._face if clip._face is not False else None
+    with clip._lock:
+        if clip._face is not None:
+            return clip._face if clip._face is not False else None
+        try:
+            return _face_series_locked(clip, fps)
+        except Exception:
+            clip._face = False
+            return None
+
+
+def _face_series_locked(clip, fps=2.0):
     clip._face = False
     if not clip.has_video:
         return None
@@ -547,7 +681,7 @@ def face_series(clip, fps=2.0):
     s = np.array(rows, dtype=np.float32).T          # (2, samples)
     if (s[0] > 0).mean() < 0.05:                    # basically no faces seen
         return None
-    mu, sd = s.mean(axis=1, keepdims=True), s.std(axis=1, keepdims=True) + 1e-6
+    mu, sd = s.mean(axis=1, keepdims=True), np.maximum(s.std(axis=1, keepdims=True), 0.05)
     clip._face = ((s - mu) / sd).astype(np.float32)
     return clip._face
 
@@ -562,7 +696,26 @@ def _series_score(a, b, lag_s, fps):
     if s1 - s0 < fps * 3:
         return 0.0
     x, y = a[:, s0:s1], b[:, s0 - k:s1 - k]
-    return float(np.mean(np.sum(x * y, axis=0)) / a.shape[0])
+    v = float(np.mean(np.sum(x * y, axis=0)) / a.shape[0])
+    return max(-1.0, min(1.0, v)) if math.isfinite(v) else 0.0
+
+
+def _series_best(a, b, fps, min_overlap_s=3.0):
+    """Best (score, lag_s, margin) via FFT correlation, O(n log n)."""
+    if a is None or b is None or a.shape[1] < fps * min_overlap_s \
+            or b.shape[1] < fps * min_overlap_s:
+        return None
+    R, k0 = _xcorr(a.astype(np.float64), b.astype(np.float64))
+    # _peaks normalises by BANDS; series rows differ, rescale after
+    cands = _peaks(R * (BANDS / a.shape[0]), k0, a.shape[1], b.shape[1],
+                   int(min_overlap_s * fps), top=8, fps=fps)
+    if not cands:
+        return None
+    best = cands[0]
+    second = next((c["audio"] for c in cands[1:]
+                   if abs(c["lag_s"] - best["lag_s"]) > 2.0), 0.0)
+    score = max(-1.0, min(1.0, best["audio"]))
+    return score, best["lag_s"], score - second
 
 
 # ---------------------------------------------------------------- scoring
@@ -577,12 +730,14 @@ def pair_candidates(a, b, faces=False, accuracy=3, order="auto"):
     if fa.shape[1] == 0 or fb.shape[1] == 0:
         return []
     frac = {1: 0.5, 2: 0.42, 3: 0.35, 4: 0.25, 5: 0.15}.get(accuracy, 0.35)
-    min_ov = int(max(3.0, min(15.0, frac * min(a.duration, b.duration))) * FEAT_FPS)
+    feat_dur = min(fa.shape[1], fb.shape[1]) / FEAT_FPS
+    min_ov = int(max(3.0, min(15.0, frac * feat_dur)) * FEAT_FPS)
     if min(fa.shape[1], fb.shape[1]) > 60000:      # >10 min: coarse search first
         ca, cb = _down(fa), _down(fb)
         R, k0 = _xcorr(ca, cb)
         coarse = _peaks(R, k0, ca.shape[1], cb.shape[1],
-                        max(min_ov // 10, 50), top=4 + accuracy * 2)
+                        max(min_ov // 10, 50), top=4 + accuracy * 2,
+                        fps=FEAT_FPS / 10)
         cands = []
         for c in coarse:                            # refine each at full rate
             lag = int(round(c["lag_s"] * FEAT_FPS))
@@ -601,6 +756,11 @@ def pair_candidates(a, b, faces=False, accuracy=3, order="auto"):
                 cands.append({"lag_s": best[1] / FEAT_FPS, "audio": best[0],
                               "overlap_s": best[2] / FEAT_FPS})
         cands.sort(key=lambda c: -c["audio"])
+        ded = []
+        for c in cands:
+            if not any(abs(c["lag_s"] - d["lag_s"]) < 0.5 for d in ded):
+                ded.append(c)
+        cands = ded
     else:
         R, k0 = _xcorr(fa, fb)
         cands = _peaks(R, k0, fa.shape[1], fb.shape[1], max(min_ov, 100),
@@ -681,6 +841,20 @@ def measure_drift(a, b, lag_s):
 
 # ---------------------------------------------------------------- visual
 def visual_series(clip, fps=5.0):
+    clip = clip
+    if clip._visual is not None:
+        return clip._visual if clip._visual is not False else None
+    with clip._lock:
+        if clip._visual is not None:
+            return clip._visual if clip._visual is not False else None
+        try:
+            return _visual_series_locked(clip, fps)
+        except Exception:
+            clip._visual = False
+            return None if False is False else False
+
+
+def _visual_series_locked(clip, fps=5.0):
     """Motion-energy + brightness-change series (no flash needed).
 
     Rows: frame-diff energy, brightness delta. Correlates across angles for
@@ -713,12 +887,26 @@ def visual_series(clip, fps=5.0):
     s = np.array(rows, dtype=np.float32).T
     if s[0].std() < 0.05:            # locked-off, nothing moving: no signal
         return None
-    mu, sd = s.mean(axis=1, keepdims=True), s.std(axis=1, keepdims=True) + 1e-6
+    mu, sd = s.mean(axis=1, keepdims=True), np.maximum(s.std(axis=1, keepdims=True), 0.05)
     clip._visual = ((s - mu) / sd).astype(np.float32)
     return clip._visual
 
 
 def mouth_series(clip, fps=10.0):
+    clip = clip
+    if clip._mouth is not None:
+        return clip._mouth if clip._mouth is not False else None
+    with clip._lock:
+        if clip._mouth is not None:
+            return clip._mouth if clip._mouth is not False else None
+        try:
+            return _mouth_series_locked(clip, fps)
+        except Exception:
+            clip._mouth = False
+            return None if False is False else False
+
+
+def _mouth_series_locked(clip, fps=10.0):
     """Mouth-region motion of the largest face, for lip-motion sync.
 
     YuNet landmarks give mouth corners; the crop between/around them is
@@ -778,7 +966,7 @@ def mouth_series(clip, fps=10.0):
     s = np.array(rows, dtype=np.float32).T
     if (s[0] > 0).mean() < 0.3 or s.std(axis=1).max() < 1e-3:
         return None
-    mu, sd = s.mean(axis=1, keepdims=True), s.std(axis=1, keepdims=True) + 1e-6
+    mu, sd = s.mean(axis=1, keepdims=True), np.maximum(s.std(axis=1, keepdims=True), 0.05)
     clip._mouth = ((s - mu) / sd).astype(np.float32)
     return clip._mouth
 
@@ -792,7 +980,7 @@ def audio_envelope_series(clip, fps=10.0):
     step = int(FEAT_FPS / fps)
     n = len(env) // step
     env = env[:n * step].reshape(n, step).mean(axis=1).astype(np.float32)
-    return ((env - env.mean()) / (env.std() + 1e-6))[None, :]
+    return ((env - env.mean()) / max(env.std(), 0.05))[None, :]
 
 
 # ---------------------------------------------------------------- fingerprint
@@ -849,16 +1037,30 @@ def _norm_word(w):
     return re.sub(r"[^a-z0-9']", "", w.lower())
 
 
+_FW_MODEL = [None]
+
+
 def transcribe_words(clip, progress=log):
     """[(start_s, word), ...] via mlx-whisper (Mac) or faster-whisper."""
     if clip._words is not None:
         return clip._words
+    with clip._lock:
+        if clip._words is not None:
+            return clip._words
+        try:
+            return _transcribe_locked(clip, progress)
+        except Exception:
+            clip._words = []
+            return clip._words
+
+
+def _transcribe_locked(clip, progress=log):
     clip._words = []
     if not clip.has_audio:
         return clip._words
     cache = None
     if TRANSCRIPT_CACHE:
-        cache = Path(TRANSCRIPT_CACHE) / (Path(clip.name).stem + ".words.json")
+        cache = Path(TRANSCRIPT_CACHE) / (hashlib.sha1(clip.path.encode()).hexdigest()[:12] + "-" + Path(clip.name).stem + ".words.json")
         if cache.exists():
             try:
                 clip._words = [tuple(x) for x in json.loads(cache.read_text())]
@@ -875,18 +1077,20 @@ def transcribe_words(clip, progress=log):
                                    word_timestamps=True, verbose=False)
         words = [(w["start"], w["word"]) for seg in r["segments"]
                  for w in seg.get("words", [])]
-    except ImportError:
+    except Exception:
         pass
     if words is None:
         try:
             from faster_whisper import WhisperModel
             progress(f"  transcribing {clip.name} (faster-whisper {TRANSCRIPT_MODEL})")
-            model = WhisperModel(TRANSCRIPT_MODEL, device="auto",
-                                 compute_type="int8")
+            if _FW_MODEL[0] is None:
+                _FW_MODEL[0] = WhisperModel(TRANSCRIPT_MODEL, device="auto",
+                                            compute_type="int8")
+            model = _FW_MODEL[0]
             segments, _ = model.transcribe(clip.path, word_timestamps=True,
                                            language="en")
             words = [(w.start, w.word) for seg in segments for w in (seg.words or [])]
-        except ImportError:
+        except Exception:
             progress("  transcript assist unavailable: install mlx-whisper "
                      "(Mac) or faster-whisper")
             return clip._words
@@ -938,10 +1142,19 @@ def _refine_near(a, b, approx_lag, window=2.0):
     if fa.shape[1] == 0 or fb.shape[1] == 0:
         return None
     min_ov = int(max(3.0, min(15.0, 0.35 * min(a.duration, b.duration))) * FEAT_FPS)
-    R, k0 = _xcorr(fa, fb)
-    for c in _peaks(R, k0, fa.shape[1], fb.shape[1], max(min_ov, 100), top=12):
-        if abs(c["lag_s"] - approx_lag) <= window and c["audio"] >= 0.08:
-            return c
+    # slice both around the expected overlap instead of full xcorr
+    lag_f = int(approx_lag * FEAT_FPS)
+    a0 = max(0, lag_f - int(window * FEAT_FPS) - 100)
+    b0 = max(0, -lag_f - int(window * FEAT_FPS) - 100)
+    span = int((min(a.duration, b.duration) + 2 * window + 2) * FEAT_FPS)
+    sa, sb = fa[:, a0:a0 + span], fb[:, b0:b0 + span]
+    if sa.shape[1] < 100 or sb.shape[1] < 100:
+        return None
+    R, k0 = _xcorr(sa, sb)
+    for c in _peaks(R, k0, sa.shape[1], sb.shape[1], max(min_ov, 100), top=12):
+        lag = c["lag_s"] + (a0 - b0) / FEAT_FPS
+        if abs(lag - approx_lag) <= window and c["audio"] >= 0.08:
+            return {**c, "lag_s": lag}
     return None
 
 
@@ -956,6 +1169,11 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
         if ts.get("wave_source"):
             c.wave_source = ts["wave_source"]
             c._feat = None
+    for c in clips:      # re-entry: no stale placement state
+        if not c.locked:
+            c.offset, c.confidence, c.margin, c.drift_ppm = 0.0, 0.0, 0.0, 0.0
+            c.method, c.label = "unplaced", ""
+            c.notes = [nt for nt in c.notes if "silent" in nt]
     forb = {frozenset(p) for p in forbidden_pairs}
     forb_shifts = forbidden_shifts or {}
     n = len(clips)
@@ -968,8 +1186,15 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
     # analyse every clip's audio in parallel (ffmpeg + FFT release the GIL)
     from concurrent.futures import ThreadPoolExecutor
     progress(f"Analysing audio: {n} clips")
-    with ThreadPoolExecutor(max_workers=min(8, n)) as pool:
-        list(pool.map(audio_features, clips))
+    def _feat_safe(c):
+        try:
+            return audio_features(c)
+        except Exception:
+            c._feat = np.zeros((BANDS, 0), dtype=np.float32)
+            return c._feat
+    workers = 4 if sum(c.duration for c in clips) > 4 * 3600 else 8
+    with ThreadPoolExecutor(max_workers=min(workers, n)) as pool:
+        list(pool.map(_feat_safe, clips))
     edges = {}   # (i,j) -> candidate dict for j relative to i
     pairs = [(i, j) for i in range(n) for j in range(n) if i != j]
     if n > 12:
@@ -1001,19 +1226,26 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
         if (j, i) in seen or i == j:
             continue
         seen.add((i, j))
-        if frozenset((clips[i].name, clips[j].name)) not in forb:
+        if frozenset((clips[i].path, clips[j].path)) not in forb and frozenset((clips[i].name, clips[j].name)) not in forb:
             uniq.append((i, j))
 
     def _pair(ij):
         i, j = ij
+        try:
+            return _pair_inner(i, j)
+        except Exception:
+            return i, j, []
+
+    def _pair_inner(i, j):
         ts = {**track_settings.get(clips[i].group, {}),
               **track_settings.get(clips[j].group, {})}
         cands = pair_candidates(clips[i], clips[j], faces=faces,
                                 accuracy=int(ts.get("accuracy", accuracy)),
                                 order=ts.get("order", order))
+        bad_shifts = forb_shifts.get(clips[j].path, forb_shifts.get(clips[j].name, []))
         cands = [c for c in cands
                  if not any(abs((clips[i].offset + c["lag_s"]) - bad) < 1.0
-                            for bad in forb_shifts.get(clips[j].name, []))]
+                            for bad in bad_shifts)]
         return i, j, cands
 
     done = 0
@@ -1023,8 +1255,8 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
             if done % 10 == 0:
                 progress(f"PROGRESS {done}/{len(uniq)}")
             cands = [c for c in cands if math.isfinite(c["audio"])
-                     and math.isfinite(c["lag_s"])]
-            if not cands or cands[0]["audio"] < threshold:
+                     and math.isfinite(c["lag_s"]) and c["audio"] >= threshold]
+            if not cands:
                 continue
             best = cands[0]
             best["margin"] = best["total"] - (cands[1]["total"] if len(cands) > 1 else 0)
@@ -1069,11 +1301,37 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
         parent[j] = i
         placed.add(j)
 
+    # anchor-graph coverage: unplaced clips vs every placed clip
+    if len(placed) < n and n > 12:
+        todo = [(i, j) for j in range(n) if j not in placed
+                for i in sorted(placed)]
+        if todo:
+            progress(f"Second pass: {len(todo)} pairs for "
+                     f"{n - len(placed)} unplaced clip(s)")
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for i, j, cands in pool.map(_pair, todo):
+                    cands = [c for c in cands if math.isfinite(c["audio"])
+                             and c["audio"] >= threshold]
+                    if not cands or j in placed:
+                        continue
+                    best = cands[0]
+                    best["margin"] = best["total"] - (cands[1]["total"]
+                                                      if len(cands) > 1 else 0)
+                    edges[(i, j)] = best
+                    edges[(j, i)] = {**best, "lag_s": -best["lag_s"]}
+                    clips[j].offset = clips[i].offset + best["lag_s"]
+                    clips[j].method = "audio"
+                    clips[j].confidence = float(min(1.0, best["audio"] * 2.2))
+                    clips[j].margin = float(best["margin"])
+                    parent[j] = i
+                    placed.add(j)
+
     # global optimisation: solve all strong pairwise offsets together
     # (weighted least squares, outlier edges rejected) instead of trusting
     # the spanning-tree path alone. Reference stays fixed at 0.
     strong = [(i, j, e) for (i, j), e in edges.items()
               if i < j and e["audio"] > 0.15 and i in placed and j in placed]
+    tree_offsets = {i: clips[i].offset for i in placed}
     if len(strong) >= len(placed):
         idx = {c: k for k, c in enumerate(sorted(placed))}
         for _ in range(len(strong)):
@@ -1085,18 +1343,40 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
                 A.append(row); y.append(e["lag_s"])
                 w.append(e["audio"] + min(e["margin"], 0.2))
             A, y, w = np.array(A), np.array(y), np.array(w)
-            # fix reference column out by solving with a heavy prior row
-            prior = np.zeros((1, len(idx))); prior[0, idx[ref]] = 100.0
-            Aw = np.vstack([A * w[:, None], prior])
-            yw = np.concatenate([y * w, [0.0]])
+            # heavy priors: reference at 0, locked clips at their offset
+            priors, prior_y = [], []
+            for c in placed:
+                if c == ref or clips[c].locked:
+                    row = np.zeros(len(idx)); row[idx[c]] = 100.0
+                    priors.append(row)
+                    prior_y.append(100.0 * (0.0 if c == ref else tree_offsets[c]))
+            Aw = np.vstack([A * w[:, None]] + priors)
+            yw = np.concatenate([y * w, prior_y])
             sol, *_ = np.linalg.lstsq(Aw, yw, rcond=None)
             resid = np.abs(A @ sol - y)
             if resid.max() <= 0.25 or len(strong) <= len(placed) - 1:
                 break
-            strong.pop(int(np.argmax(resid)))   # drop worst outlier, refit
+            order = np.argsort(-resid)
+            dropped = False
+            for oi in order:      # never drop a clip's only bridge edge
+                i2, j2, _ = strong[int(oi)]
+                deg = {x: sum(1 for a2, b2, _ in strong if x in (a2, b2))
+                       for x in (i2, j2)}
+                if min(deg.values()) > 1:
+                    strong.pop(int(oi))
+                    dropped = True
+                    break
+            if not dropped:
+                break
         if np.all(np.isfinite(sol)):
+            connected = {x for i2, j2, _ in strong for x in (i2, j2)}
             for c in placed:
-                clips[c].offset = float(sol[idx[c]])
+                if clips[c].locked or c == ref:
+                    clips[c].offset = tree_offsets[c]
+                elif c in connected:
+                    clips[c].offset = float(sol[idx[c]])
+                else:
+                    clips[c].offset = tree_offsets[c]
 
     # cycle check: any strong edge disagreeing with placed offsets
     for (i, j), e in edges.items():
@@ -1107,14 +1387,14 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
 
     if stages_out is not None:
         stages_out.append({"name": "strict audio",
-                           "offsets": {c.name: c.offset for c in clips},
+                           "offsets": {c.path: c.offset for c in clips},
                            "placed": len(placed)})
     if last_try and len(placed) < n:
         # second pass at half threshold for whatever is still unplaced
         for (i, j) in list(pairs):
             if j in placed or i not in placed:
                 continue
-            if frozenset((clips[i].name, clips[j].name)) in forb:
+            if (frozenset((clips[i].path, clips[j].path)) in forb or frozenset((clips[i].name, clips[j].name)) in forb):
                 continue
             cands = pair_candidates(clips[i], clips[j], faces=False,
                                     accuracy=5, order=order)
@@ -1125,7 +1405,7 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
                 placed.add(j)
         if stages_out is not None:
             stages_out.append({"name": "last-try",
-                               "offsets": {c.name: c.offset for c in clips},
+                               "offsets": {c.path: c.offset for c in clips},
                                "placed": len(placed)})
 
     # rescue the rest: face correlation vs reference, then file time, then append
@@ -1136,10 +1416,10 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
         c, r = clips[j], clips[ref]
         # per-camera clock learning: same group = same device, same clock
         # error. One confident clip teaches the offset for the rest.
-        if c.created_source in ("tag", "filename"):
+        if c.created_source in ("tag", "filename", "gps"):
             deltas = [clips[i].offset - clips[i].created for i in placed
                       if clips[i].group == c.group
-                      and clips[i].created_source in ("tag", "filename")
+                      and clips[i].created_source == c.created_source
                       and clips[i].method in ("audio", "reference")]
             if deltas:
                 spread = max(deltas) - min(deltas)
@@ -1153,11 +1433,17 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
                     continue
         # extra sync methods, when enabled: timecode / LTC / QR / clap
         placed_extra = False
-        anchors = [clips[i] for i in placed]
-        if markers and c.name in markers:
+        anchors = sorted((clips[i] for i in placed
+                          if clips[i].confidence >= 0.35 or clips[i].locked
+                          or i == ref),
+                         key=lambda a: -a.confidence)
+        mk = markers or {}
+        c_mark = mk.get(c.path, mk.get(c.name))
+        if c_mark is not None:
             for a in anchors:
-                if a.name in markers:
-                    c.offset = a.offset + markers[a.name] - markers[c.name]
+                a_mark = mk.get(a.path, mk.get(a.name))
+                if a_mark is not None:
+                    c.offset = a.offset + a_mark - c_mark
                     c.method, c.confidence = "marker", 0.95
                     c.notes.append("placed by manual sync marker (in/out/marker)")
                     placed_extra = True
@@ -1222,28 +1508,28 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
                             break
         if not placed_extra and methods:
             def series_rescue(fn, fps, thresh, method, note, conf=0.65):
-                mine = fn(c)
+                try:
+                    mine = fn(c)
+                except Exception:
+                    return False
                 if mine is None:
                     return False
+                best = None
                 for a in anchors:
-                    theirs = fn(a)
-                    if theirs is None:
+                    try:
+                        theirs = fn(a)
+                    except Exception:
                         continue
-                    scores = []
-                    lag = -c.duration + 3
-                    while lag < a.duration - 3:
-                        scores.append((_series_score(theirs, mine, lag, fps), lag))
-                        lag += 1.0 / fps
-                    scores.sort(reverse=True)
-                    best_score, best_lag = scores[0] if scores else (0, None)
-                    second = next((sc for sc, l in scores
-                                   if abs(l - best_lag) > 2.0), 0.0)
-                    if best_lag is not None and best_score > thresh \
-                            and best_score - second > 0.15:
-                        c.offset = a.offset + best_lag
-                        c.method, c.confidence = method, conf
-                        c.notes.append(note)
-                        return True
+                    hit = _series_best(theirs, mine, fps)
+                    if hit and hit[0] > thresh and hit[2] > 0.15:
+                        if best is None or hit[2] > best[0][2]:
+                            best = (hit, a)
+                if best:
+                    (score, lag, margin), a = best
+                    c.offset = a.offset + lag
+                    c.method, c.confidence = method, conf
+                    c.notes.append(note)
+                    return True
                 return False
             if "identity" in methods:
                 placed_extra = series_rescue(
@@ -1396,16 +1682,11 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
         # visual motion/brightness correlation vs reference
         if c.has_video:
             sr, sc = visual_series(r), visual_series(c)
-            if sr is not None and sc is not None:
-                best_lag, best_score = None, 0.25
-                lag = -c.duration + 5
-                while lag < r.duration - 5:
-                    s_ = _series_score(sr, sc, lag, 5.0)
-                    if s_ > best_score:
-                        best_score, best_lag = s_, lag
-                    lag += 0.2
-                if best_lag is not None:
-                    c.offset, c.method = best_lag, "visual"
+            hit = _series_best(sr, sc, 5.0, min_overlap_s=5.0)
+            if hit and hit[0] > 0.25 and hit[2] > 0.15:
+                best_score, best_lag = hit[0], hit[1]
+                if True:
+                    c.offset, c.method = r.offset + best_lag, "visual"
                     c.confidence = float(min(0.65, best_score))
                     c.notes.append("placed by motion/brightness correlation - "
                                    "verify by eye, accuracy about 0.2s")
@@ -1413,16 +1694,11 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
                     continue
             # lip motion vs reference audio envelope
             mouth, env = mouth_series(c), audio_envelope_series(r)
-            if mouth is not None and env is not None:
-                best_lag, best_score = None, 0.2
-                lag = -c.duration + 5
-                while lag < r.duration - 5:
-                    s_ = _series_score(env, mouth, lag, 10.0)
-                    if s_ > best_score:
-                        best_score, best_lag = s_, lag
-                    lag += 0.1
-                if best_lag is not None:
-                    c.offset, c.method = best_lag, "lip-motion"
+            hit = _series_best(env, mouth, 10.0, min_overlap_s=5.0)
+            if hit and hit[0] > 0.2 and hit[2] > 0.15:
+                best_score, best_lag = hit[0], hit[1]
+                if True:
+                    c.offset, c.method = r.offset + best_lag, "lip-motion"
                     c.confidence = float(min(0.6, best_score))
                     c.notes.append("placed by lip motion against reference audio - "
                                    "verify by eye, accuracy about 0.3s")
@@ -1459,16 +1735,11 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
         done_face = False
         if faces and c.has_video:
             sr, sc = face_series(r), face_series(c)
-            if sr is not None and sc is not None:
-                best_lag, best_score = None, 0.15
-                lag = -c.duration + 5
-                while lag < r.duration - 5:
-                    s = _series_score(sr, sc, lag, 2.0)
-                    if s > best_score:
-                        best_score, best_lag = s, lag
-                    lag += 0.5
-                if best_lag is not None:
-                    c.offset, c.method = best_lag, "face"
+            hit = _series_best(sr, sc, 2.0, min_overlap_s=5.0)
+            if hit and hit[0] > 0.15 and hit[2] > 0.15:
+                best_score, best_lag = hit[0], hit[1]
+                if True:
+                    c.offset, c.method = r.offset + best_lag, "face"
                     c.confidence = float(min(0.6, best_score))
                     c.notes.append("placed by face movement only - verify by eye, "
                                    "accuracy is about half a second")
@@ -1478,10 +1749,10 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
             continue
         # anchor to the placed clip with the closest trustworthy file time
         anchors = [clips[i] for i in placed
-                   if clips[i].created_source in ("tag", "filename")]
+                   if clips[i].created_source in ("tag", "filename", "gps")]
         anchor = min(anchors, key=lambda a: abs(c.created - a.created), default=None)
         placed_by_time = False
-        if c.created_source in ("tag", "filename") and anchor is not None:
+        if c.created_source in ("tag", "filename", "gps") and anchor is not None:
             cand = anchor.offset + (c.created - anchor.created)
             if -3600 < cand < end + 3600:      # must land near the event
                 c.offset, c.method, c.confidence = cand, "filetime", 0.25
@@ -1582,7 +1853,7 @@ def waveform_peaks(clip, per_sec=20):
         return clip._peaks
     proc = subprocess.run(
         ["ffmpeg", "-v", "quiet", "-i", clip.path, "-vn", "-ac", "1",
-         "-ar", str(SR), "-f", "s16le", "-"], capture_output=True)
+         "-ar", str(SR), "-f", "s16le", "-"], capture_output=True, timeout=3600)
     raw = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768
     step = SR // per_sec
     n = len(raw) // step
@@ -1623,22 +1894,37 @@ def assign_rows(clips):
         rows = []          # list of (row_name, last_end_offset)
         for c in sorted(gclips, key=lambda c: (c.offset, c.created,
                                                _natural_key(c.name))):
+            tol = 1.0 / (c.fps or 25.0)
             for i, (row_name, last_end) in enumerate(rows):
-                if c.offset >= last_end - 0.5:
+                if c.offset >= last_end - tol:
                     c.row = row_name
-                    rows[i] = (row_name, c.offset + c.duration)
+                    rows[i] = (row_name, max(last_end, c.offset + visible_dur(c)))
                     break
             else:
                 row_name = group if not rows else f"{group}-{len(rows) + 1}"
+                while row_name in {r for r, _ in rows} or \
+                        (rows and row_name in groups):
+                    row_name += "-2"
                 c.row = row_name
-                rows.append((row_name, c.offset + c.duration))
+                rows.append((row_name, c.offset + visible_dur(c)))
     return clips
+
+
+def _fps_fraction(fps):
+    from fractions import Fraction
+    for exact, frac in [(23.976, Fraction(24000, 1001)),
+                        (29.97, Fraction(30000, 1001)),
+                        (47.952, Fraction(48000, 1001)),
+                        (59.94, Fraction(60000, 1001))]:
+        if abs(fps - exact) < 0.02:
+            return frac
+    return Fraction(fps).limit_denominator(1001)
 
 
 def _rational_time(seconds, fps):
     from fractions import Fraction
     frames = int(round((seconds if math.isfinite(seconds) else 0) * fps))
-    f = Fraction(frames, 1) / Fraction(fps).limit_denominator(1001)
+    f = Fraction(frames, 1) / _fps_fraction(fps)
     return f"{f.numerator}/{f.denominator}s" if f.denominator != 1 else f"{f.numerator}s"
 
 
@@ -1656,7 +1942,7 @@ def export_fcpxml_multicam(clips, out_path, fps=None, name="SyncingFeeling Multi
         fps = sorted(vids)[len(vids) // 2] if vids else 25.0
     fps, tb, ntsc = _rate(fps)
     T = lambda s: _rational_time(s, fps)
-    total = max(c.offset + c.duration for c in clips)
+    total = max(c.offset + visible_dur(c) for c in clips)
     width = max((c.width for c in clips if c.has_video), default=1920)
     height = max((c.height for c in clips if c.has_video), default=1080)
     rows = []
@@ -1671,18 +1957,29 @@ def export_fcpxml_multicam(clips, out_path, fps=None, name="SyncingFeeling Multi
     root = ET.Element("fcpxml", {"version": "1.10"})
     resources = _sub(root, "resources")
     from fractions import Fraction
-    fd = Fraction(1, 1) / Fraction(fps).limit_denominator(1001)
+    fd = Fraction(1, 1) / _fps_fraction(fps)
     _sub(resources, "format", id="r1", name=f"SyncingFeeling {fps:g}p",
          frameDuration=f"{fd.numerator}/{fd.denominator}s",
          width=str(width), height=str(height))
-    asset_ids = {}
+    asset_ids, fmt_ids = {}, {"r1": (width, height)}
     for i, c in enumerate(clips):
         aid = f"a{i + 1}"
         asset_ids[c.path] = aid
+        fid = "r1"
+        if c.has_video and (c.width, c.height) != (width, height):
+            fid = f"r{len(fmt_ids) + 1}"
+            if (c.width, c.height) not in fmt_ids.values():
+                fmt_ids[fid] = (c.width, c.height)
+                _sub(resources, "format", id=fid, name=f"{c.width}x{c.height}",
+                     frameDuration=f"{fd.numerator}/{fd.denominator}s",
+                     width=str(c.width), height=str(c.height))
+            else:
+                fid = next(k for k, v in fmt_ids.items()
+                           if v == (c.width, c.height))
         _sub(resources, "asset", id=aid, name=c.name,
-             src="file://" + quote(c.path), start="0s",
+             src=Path(c.path).resolve().as_uri(), start="0s",
              duration=T(c.duration), hasVideo="1" if c.has_video else "0",
-             hasAudio="1" if c.has_audio else "0", format="r1",
+             hasAudio="1" if c.has_audio else "0", format=fid,
              audioSources="1" if c.has_audio else "0",
              audioChannels=str(c.channels or 0),
              audioRate=str(c.samplerate or 48000))
@@ -1699,36 +1996,52 @@ def export_fcpxml_multicam(clips, out_path, fps=None, name="SyncingFeeling Multi
                 _sub(angle, "gap", name="Gap", offset=T(cursor),
                      duration=T(c.offset - cursor))
             _sub(angle, "asset-clip", name=c.name, ref=asset_ids[c.path],
-                 offset=T(c.offset), start="0s", duration=T(c.duration),
+                 offset=T(c.offset), start=T(c.trim_in),
+                 duration=T(visible_dur(c)),
+                 enabled="0" if c.disabled else "1",
                  srcEnable="all" if not audio_rows else "video")
-            cursor = max(cursor, c.offset + c.duration)
+            cursor = max(cursor, c.offset + visible_dur(c))
         if cursor < total - 0.001:
             _sub(angle, "gap", name="Gap", offset=T(cursor),
                  duration=T(total - cursor))
 
     if replaced_compounds:
         recorders = [c for c in clips if not c.has_video and c.has_audio]
+        comp_of = {}
         for ci, c in enumerate([c for c in clips if c.has_video]):
+            comp_of[c.path] = f"cmp{ci + 1}"
             comp_media = _sub(resources, "media", id=f"cmp{ci + 1}",
                               name=Path(c.name).stem + " good-audio")
             comp_seq = _sub(comp_media, "sequence", format="r1",
-                            duration=T(c.duration), tcStart="0s",
+                            duration=T(visible_dur(c)), tcStart="0s",
                             tcFormat="NDF", audioLayout="stereo",
                             audioRate="48k")
             comp_spine = _sub(comp_seq, "spine")
             ac = _sub(comp_spine, "asset-clip", name=c.name,
-                      ref=asset_ids[c.path], offset="0s", start="0s",
-                      duration=T(c.duration), srcEnable="video")
+                      ref=asset_ids[c.path], offset="0s", start=T(c.trim_in),
+                      duration=T(visible_dur(c)), srcEnable="video")
             if recorders:
-                rec = max(recorders, key=lambda r: max(
-                    0, min(r.offset + r.duration, c.offset + c.duration) -
-                    max(r.offset, c.offset)))
-                _sub(ac, "asset-clip", name=rec.name,
-                     ref=asset_ids[rec.path], lane="-1",
-                     offset=T(max(0.0, c.offset - rec.offset)),
-                     start=T(max(0.0, c.offset - rec.offset)),
-                     duration=T(c.duration), srcEnable="audio",
-                     role="dialogue")
+                def _ov(r):
+                    return max(0.0, min(r.offset + visible_dur(r),
+                                        c.offset + visible_dur(c)) -
+                               max(r.offset, c.offset))
+                rec = max(recorders, key=_ov)
+                if _ov(rec) > 0:
+                    start_in = max(0.0, c.offset - rec.offset) + rec.trim_in
+                    _sub(ac, "asset-clip", name=rec.name,
+                         ref=asset_ids[rec.path], lane="-1",
+                         offset="0s", start=T(start_in),
+                         duration=T(min(visible_dur(c), _ov(rec))),
+                         srcEnable="audio", role="dialogue")
+        # point angle clips at their compounds so they are actually used
+        for angle in multicam.iter("mc-angle"):
+            for ac_el in angle.iter("asset-clip"):
+                for c in clips:
+                    if asset_ids.get(c.path) == ac_el.get("ref") \
+                            and c.path in comp_of:
+                        ac_el.set("ref", comp_of[c.path])
+                        ac_el.set("start", "0s")
+                        ac_el.set("srcEnable", "all")
     library = _sub(root, "library")
     event = _sub(library, "event", name=name)
     project = _sub(event, "project", name=name)
@@ -1749,9 +2062,10 @@ def export_fcpxml_multicam(clips, out_path, fps=None, name="SyncingFeeling Multi
         for c in sorted([c for c in clips if c.row == row],
                         key=lambda c: c.offset):
             _sub(mc, "asset-clip", name=c.name, ref=asset_ids[c.path],
-                 lane=str(-lane), offset=T(c.offset), start="0s",
-                 duration=T(c.duration), srcEnable="audio",
-                 role="dialogue" if label_mode == "role" else "music")
+                 lane=str(-lane), offset=T(c.offset), start=T(c.trim_in),
+                 duration=T(visible_dur(c)), srcEnable="audio",
+                 enabled="0" if c.disabled else "1",
+                 role="dialogue")
     ET.indent(root, space="  ")
     Path(out_path).write_bytes(
         b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' +
@@ -1802,16 +2116,23 @@ def transcode_clip(c, out_dir, target_fps=None, progress=log):
     """
     dest_dir = Path(out_dir) / "transcoded" / re.sub(r"[^\w.-]+", "_", c.row or c.group)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / (Path(c.name).stem + ".mov")
+    needs_transcode = (c.vfr or c.interlaced or
+                       (c.codec == "hevc" and "422" in c.pix_fmt
+                        and "10" in c.pix_fmt))
     rewrap = (c.codec in ("h264", "hevc", "prores", "dnxhd", "mpeg4")
-              and not target_fps)
+              and not target_fps and not needs_transcode)
     mode = "rewrap" if rewrap else "transcode"
-    if dest.exists() and dest.stat().st_size > 0:
+    dest = hashed_dest(dest_dir, c, ".mov", f"{mode}|{target_fps}")
+    if dest.exists() and dest.stat().st_size > 0 and probe(dest):
         progress(f"  {mode} exists, reusing {dest.name}")
     else:
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", c.path]
+        dest.unlink(missing_ok=True)
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", c.path,
+               "-map", "0:v:0", "-map", "0:a?"]
         if rewrap:
             cmd += ["-c:v", "copy", "-c:a", "pcm_s16le"]
+            if c.codec == "hevc":
+                cmd += ["-tag:v", "hvc1"]
         else:
             vf = []
             if c.interlaced:
@@ -1826,18 +2147,19 @@ def transcode_clip(c, out_dir, target_fps=None, progress=log):
             cmd += ["-metadata", "creation_time=" +
                     datetime.fromtimestamp(c.created, timezone.utc).strftime(
                         "%Y-%m-%dT%H:%M:%SZ")]
-        cmd += [str(dest)]
+        cmd += ["{OUT}"]
         progress(f"  {mode} {c.name} -> {dest}"
                  + (f" at {target_fps:g} fps" if target_fps and not rewrap else ""))
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0 or not dest.exists():
-            progress(f"  {mode} FAILED for {c.name}: {r.stderr.strip()[:200]}")
+        if atomic_ffmpeg(cmd, dest) is None or not probe(dest):
+            progress(f"  {mode} FAILED for {c.name}")
             return None
     c.original_path = c.path
     c.path = str(dest)
     c.name = dest.name
     if not rewrap:
         c.codec = "prores"
+        if c.interlaced:
+            c.fps = (c.fps or 25) * 2   # yadif=1 doubles field rate
         c.interlaced = False
         if target_fps:
             c.fps = target_fps
@@ -1847,7 +2169,10 @@ def transcode_clip(c, out_dir, target_fps=None, progress=log):
 
 # ---------------------------------------------------------------- export
 def _rate(fps):
-    for exact, tb, ntsc in [(23.976, 24, True), (29.97, 30, True), (59.94, 60, True)]:
+    if not fps or not math.isfinite(fps) or fps <= 0:
+        fps = 25.0
+    for exact, tb, ntsc in [(24000/1001, 24, True), (30000/1001, 30, True),
+                            (48000/1001, 48, True), (60000/1001, 60, True)]:
         if abs(fps - exact) < 0.02:
             return exact, tb, ntsc
     tb = int(round(fps))
@@ -1855,9 +2180,10 @@ def _rate(fps):
 
 
 def _sub(parent, tag, text=None, **attrib):
-    el = ET.SubElement(parent, tag, attrib)
+    el = ET.SubElement(parent, tag,
+                       {k: xml_clean(v) for k, v in attrib.items()})
     if text is not None:
-        el.text = str(text)
+        el.text = xml_clean(text)
     return el
 
 
@@ -1882,7 +2208,7 @@ def export_xml(clips, out_path, fps=None, name="SyncingFeeling", correct_drift=F
     # video groups first (longest total first), audio-only groups last
     groups.sort(key=lambda g: (not any(c.has_video for c in clips if c.row == g),
                                -sum(c.duration for c in clips if c.row == g)))
-    total = F(max(c.offset + c.duration for c in clips))
+    total = F(max(c.offset + visible_dur(c) for c in clips))
     width = max((c.width for c in clips if c.has_video), default=1920)
     height = max((c.height for c in clips if c.has_video), default=1080)
 
@@ -1900,6 +2226,7 @@ def export_xml(clips, out_path, fps=None, name="SyncingFeeling", correct_drift=F
 
     file_ids = {c.path: f"file-{i + 1}" for i, c in enumerate(clips)}
     clip_ids = {}
+    clip_els = {}
     defined_files = set()
     counter = [0]
 
@@ -1925,18 +2252,18 @@ def export_xml(clips, out_path, fps=None, name="SyncingFeeling", correct_drift=F
                 _sub(ci, "comments", f"{k}={v}")
         _sub(ci, "duration", F(c.duration))
         _rate_el(ci, tb, ntsc)
-        dur_tl = c.duration
+        dur_tl = visible_dur(c)
         if correct_drift and abs(c.drift_ppm) > 20:
-            dur_tl = c.duration / (1 + c.drift_ppm / 1e6)
+            dur_tl = visible_dur(c) / (1 + c.drift_ppm / 1e6)
         _sub(ci, "start", F(c.offset))
-        _sub(ci, "end", F(c.offset + dur_tl))
+        _sub(ci, "end", F(c.offset) + F(dur_tl))
         _sub(ci, "in", F(c.trim_in))
-        _sub(ci, "out", F(c.trim_out or c.duration))
+        _sub(ci, "out", F(c.trim_in) + F(visible_dur(c)))
         if c.path not in defined_files:
             defined_files.add(c.path)
             f = _sub(ci, "file", id=file_ids[c.path])
             _sub(f, "name", c.name)
-            _sub(f, "pathurl", "file://localhost" + quote(c.path))
+            _sub(f, "pathurl", Path(c.path).resolve().as_uri())
             _rate_el(f, tb, ntsc)
             _sub(f, "duration", F(c.duration))
             fm = _sub(f, "media")
@@ -1973,6 +2300,7 @@ def export_xml(clips, out_path, fps=None, name="SyncingFeeling", correct_drift=F
             _sub(par, "valuemin", 0)
             _sub(par, "valuemax", 1000)
             _sub(par, "value", f"{100 * (1 + c.drift_ppm / 1e6):.4f}")
+        clip_els[cid] = ci
         return cid
 
     # video tracks
@@ -2013,24 +2341,40 @@ def export_xml(clips, out_path, fps=None, name="SyncingFeeling", correct_drift=F
         for c in gclips:
             src = c
             if replace_audio and c.has_video and recorders:
-                # marry recorder audio to this angle, scratch removed
-                rec = max(recorders, key=lambda r: max(
-                    0, min(r.offset + r.duration, c.offset + c.duration) -
-                    max(r.offset, c.offset)))
-                import copy as _copy
-                src = _copy.copy(rec)
-                src.offset = c.offset
-                src.duration = c.duration
-                src.trim_in = max(0.0, c.offset - rec.offset)
-                src.trim_out = src.trim_in + c.duration
-                src.name = rec.name
-                src.label, src.disabled = c.label, c.disabled
-            for ch in range(1, min(2, src.channels or 1) + 1):
+                def _ov(r):
+                    return max(0.0, min(r.offset + visible_dur(r),
+                                        c.offset + visible_dur(c)) -
+                               max(r.offset, c.offset))
+                rec = max(recorders, key=_ov)
+                if _ov(rec) > 0:
+                    import copy as _copy
+                    src = _copy.copy(rec)
+                    src.offset = c.offset
+                    src.trim_in = rec.trim_in + max(0.0, c.offset - rec.offset)
+                    src.trim_out = src.trim_in + min(visible_dur(c), _ov(rec))
+                    src.name = rec.name
+                    src.label, src.disabled = c.label, c.disabled
+            for ch in range(1, (src.channels or 1) + 1):
                 clip_ids[(c.path, f"audio{ch}")] = clipitem(track, src, "audio", ch)
         _sub(track, "enabled", "TRUE"); _sub(track, "locked", "FALSE")
 
-    # links between a clip's video and audio items
-    # (Resolve tolerates missing links; correct ones keep A/V selection sane)
+    by_path = {}
+    for (path, kind), cid in clip_ids.items():
+        by_path.setdefault(path, []).append((kind, cid))
+    for path, items in by_path.items():
+        if len(items) < 2:
+            continue
+        for kind, cid in items:
+            el = clip_els.get(cid)
+            if el is None:
+                continue
+            for kind2, cid2 in items:
+                link = _sub(el, "link")
+                _sub(link, "linkclipref", cid2)
+                _sub(link, "mediatype",
+                     "video" if kind2 == "video" else "audio")
+                _sub(link, "trackindex", 1)
+                _sub(link, "clipindex", 1)
     # markers for anything a human should look at
     for c in clips:
         if c.notes:
@@ -2049,13 +2393,16 @@ def export_xml(clips, out_path, fps=None, name="SyncingFeeling", correct_drift=F
 def write_reports(clips, out_dir, stem="syncingfeeling"):
     out_dir = Path(out_dir)
     rows = [c.public() for c in sorted(clips, key=lambda c: (c.group, c.offset))]
-    (out_dir / f"{stem}-report.json").write_text(json.dumps(rows, indent=2))
+    (out_dir / f"{stem}-report.json").write_text(json.dumps(rows, indent=2, allow_nan=False, default=str))
     with open(out_dir / f"{stem}-report.csv", "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["group", "row", "camera", "file", "offset_s", "duration_s", "method",
                     "confidence", "margin", "drift_ppm", "created_source", "notes"])
+        def _csv(v):
+            v = str(v)
+            return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
         for c in sorted(clips, key=lambda c: (c.group, c.offset)):
-            w.writerow([c.group, c.row, c.camera, c.name, f"{c.offset:.3f}", f"{c.duration:.3f}",
+            w.writerow([_csv(c.group), _csv(c.row), _csv(c.camera), _csv(c.name), f"{c.offset:.3f}", f"{c.duration:.3f}",
                         c.method, f"{c.confidence:.2f}", f"{c.margin:.3f}",
                         c.drift_ppm, c.created_source, "; ".join(c.notes)])
 
@@ -2069,22 +2416,26 @@ def shape_timeline(clips, remove_common_gaps=False, trim_recorder=False,
     Returns (clips, segments) where segments maps old time -> new time for
     gap removal. Exporters use clip.offset/trim_in/trim_out directly.
     """
-    clips = [c for c in clips if not (delete_short and c.duration < delete_short
+    kept = [c for c in clips if not (delete_short and c.duration < delete_short
                                       and c.label != "synced")]
+    clips = kept or clips
     if trim_heads_tails:
         for c in clips:
-            c.trim_in += trim_heads_tails
-            c.offset += trim_heads_tails
-            c.trim_out = (c.trim_out or c.duration) - trim_heads_tails
+            t = min(trim_heads_tails, max(0.0, visible_dur(c) / 2 - 0.01))
+            if t <= 0:
+                continue
+            c.trim_in += t
+            c.offset += t
+            c.trim_out = (c.trim_out or c.duration) - t
     if trim_recorder:
         vids = [c for c in clips if c.has_video]
         if vids:
             lo = min(c.offset for c in vids)
-            hi = max(c.offset + c.duration for c in vids)
+            hi = max(c.offset + visible_dur(c) for c in vids)
             for c in clips:
                 if not c.has_video:
                     head = max(0.0, lo - c.offset)
-                    tail = max(0.0, c.offset + c.duration - hi)
+                    tail = max(0.0, c.offset + visible_dur(c) - hi)
                     if head:
                         c.trim_in += head
                         c.offset += head
@@ -2092,7 +2443,7 @@ def shape_timeline(clips, remove_common_gaps=False, trim_recorder=False,
                         c.trim_out = (c.trim_out or c.duration) - tail
     if remove_common_gaps:
         # intervals where at least one clip exists; collapse the rest
-        ivs = sorted((c.offset, c.offset + c.duration) for c in clips)
+        ivs = sorted((c.offset, c.offset + visible_dur(c)) for c in clips)
         merged = []
         for a, b in ivs:
             if merged and a <= merged[-1][1]:
@@ -2162,19 +2513,24 @@ def join_spanned(clips, out_dir, progress=log):
     drop = set()
     for key, parts in groups.items():
         first = parts[0]
-        dest = dest_dir / (Path(first.name).stem + "-joined" +
-                           Path(first.name).suffix)
-        if not dest.exists():
+        sig = "|".join(p.path for p in parts)
+        dest = hashed_dest(dest_dir, first, "-joined" + Path(first.name).suffix, sig)
+        expect = sum(p.duration for p in parts)
+        ok = dest.exists() and probe(dest) and \
+            abs(probe(dest).duration - expect) < max(2.0, expect * 0.05)
+        if not ok:
+            dest.unlink(missing_ok=True)
             listing = dest_dir / (dest.stem + ".txt")
             listing.write_text("".join(
-                f"file '{p.path}'\n" for p in parts))
-            r = subprocess.run(
+                "file '" + p.path.replace("'", "'\\''") + "'\n" for p in parts))
+            made = atomic_ffmpeg(
                 ["ffmpeg", "-y", "-v", "quiet", "-f", "concat", "-safe", "0",
-                 "-i", str(listing), "-c", "copy", str(dest)],
-                capture_output=True, text=True)
+                 "-i", str(listing), "-c", "copy", "{OUT}"], dest)
             listing.unlink(missing_ok=True)
-            if r.returncode != 0:
+            if made is None or not probe(dest) or \
+                    abs(probe(dest).duration - expect) > max(2.0, expect * 0.05):
                 progress(f"Spanned join failed for {first.name}, keeping parts")
+                dest.unlink(missing_ok=True)
                 continue
         joined = probe(dest)
         if not joined:
@@ -2198,14 +2554,13 @@ def render_drift_audio(c, out_dir, progress=log):
         return None
     dest_dir = Path(out_dir) / "drift-corrected"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / (Path(c.name).stem + "-drift.wav")
-    if not dest.exists():
+    dest = hashed_dest(dest_dir, c, "-drift.wav", f"{c.drift_ppm:.1f}")
+    if not (dest.exists() and probe(dest)):
+        dest.unlink(missing_ok=True)
         tempo = 1 + c.drift_ppm / 1e6
-        r = subprocess.run(
-            ["ffmpeg", "-y", "-v", "quiet", "-i", c.path, "-vn",
-             "-af", f"atempo={tempo:.6f}", "-c:a", "pcm_s16le", str(dest)],
-            capture_output=True, text=True)
-        if r.returncode != 0:
+        if atomic_ffmpeg(["ffmpeg", "-y", "-v", "quiet", "-i", c.path, "-vn",
+                          "-af", f"atempo={tempo:.6f}", "-c:a", "pcm_s16le",
+                          "{OUT}"], dest) is None:
             progress(f"Drift render failed for {c.name}")
             return None
     return dest
@@ -2224,14 +2579,17 @@ def bake_media(clips, out_dir, progress=log):
     for c in clips:
         if not c.has_video:
             continue
-        rec = max(recorders, key=lambda r: max(
-            0, min(r.offset + r.duration, c.offset + c.duration) -
-            max(r.offset, c.offset)), default=None)
-        if rec is None:
+        def _ov(r):
+            return max(0.0, min(r.offset + visible_dur(r),
+                                c.offset + visible_dur(c)) -
+                       max(r.offset, c.offset))
+        rec = max(recorders, key=_ov, default=None)
+        if rec is None or _ov(rec) <= 0:
             continue
-        start_in_rec = c.offset - rec.offset
-        dest = dest_dir / (Path(c.name).stem + "-good-audio.mov")
-        if not dest.exists():
+        start_in_rec = c.offset - rec.offset + rec.trim_in
+        dest = hashed_dest(dest_dir, c, "-good-audio.mov",
+                           f"{rec.path}|{start_in_rec:.3f}")
+        if not (dest.exists() and probe(dest)):
             cmd = ["ffmpeg", "-y", "-v", "quiet", "-i", c.path]
             if start_in_rec >= 0:
                 cmd += ["-ss", f"{start_in_rec:.3f}", "-i", rec.path]
@@ -2239,20 +2597,19 @@ def bake_media(clips, out_dir, progress=log):
                 cmd += ["-i", rec.path, "-af",
                         f"adelay={int(-start_in_rec * 1000)}:all=1"]
             cmd += ["-map", "0:v", "-map", "1:a", "-c:v", "copy",
-                    "-c:a", "pcm_s16le", "-t", f"{c.duration:.3f}",
-                    "-shortest", str(dest)]
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            if r.returncode != 0:
-                progress(f"Bake failed for {c.name}: {r.stderr[:160]}")
+                    "-c:a", "pcm_s16le", "-t", f"{visible_dur(c):.3f}",
+                    "-shortest", "{OUT}"]
+            if atomic_ffmpeg(cmd, dest) is None:
+                progress(f"Bake failed for {c.name}")
                 continue
         made.append(dest)
-        wav = dest_dir / (Path(c.name).stem + "-audio.wav")
-        if not wav.exists() and start_in_rec >= 0:
-            subprocess.run(
-                ["ffmpeg", "-y", "-v", "quiet", "-ss", f"{start_in_rec:.3f}",
-                 "-i", rec.path, "-t", f"{c.duration:.3f}",
-                 "-c:a", "pcm_s16le", str(wav)], capture_output=True)
-            if wav.exists():
+        wav = hashed_dest(dest_dir, c, "-audio.wav",
+                          f"{rec.path}|{start_in_rec:.3f}")
+        if start_in_rec >= 0:
+            if atomic_ffmpeg(
+                    ["ffmpeg", "-y", "-v", "quiet", "-ss", f"{start_in_rec:.3f}",
+                     "-i", rec.path, "-t", f"{visible_dur(c):.3f}",
+                     "-c:a", "pcm_s16le", "{OUT}"], wav) is not None:
                 made.append(wav)
     progress(f"Baked {len(made)} media file(s) -> {dest_dir}")
     return made
@@ -2275,7 +2632,8 @@ def export_aaf(clips, out_path, fps=None, name="SyncingFeeling", progress=log):
         vids = [c.fps for c in clips if c.has_video and c.fps]
         fps = sorted(vids)[len(vids) // 2] if vids else 25.0
     fps, tb, ntsc = _rate(fps)
-    edit_rate = f"{int(round(fps * 1000))}/1000" if ntsc else f"{tb}/1"
+    fr = _fps_fraction(fps)
+    edit_rate = f"{fr.numerator}/{fr.denominator}"
     F = lambda s: int(round((s if math.isfinite(s) else 0) * fps))
     rows = []
     for c in clips:
@@ -2285,36 +2643,57 @@ def export_aaf(clips, out_path, fps=None, name="SyncingFeeling", progress=log):
         comp = f.create.CompositionMob(name)
         comp.usage = "Usage_TopLevel"
         f.content.mobs.append(comp)
+        src_mobs = {}
+        def source_mob(c):
+            if c.path in src_mobs:
+                return src_mobs[c.path]
+            src = f.create.SourceMob(c.name)
+            desc = f.create.ImportDescriptor()
+            desc.locator.append(f.create.NetworkLocator(
+                Path(c.path).resolve().as_uri()))
+            src.descriptor = desc
+            f.content.mobs.append(src)
+            slots = {}
+            for kind in ("picture", "sound"):
+                if (kind == "picture") == bool(c.has_video) or c.has_audio:
+                    sl = src.create_timeline_slot(edit_rate)
+                    sl.segment = f.create.Sequence(kind)
+                    slots[kind] = sl.slot_id
+            src_mobs[c.path] = (src, slots)
+            return src_mobs[c.path]
         for ri, row in enumerate(rows):
-            slot = comp.create_timeline_slot(edit_rate)
-            slot.name = row
-            seq = f.create.Sequence("picture" if any(
-                c.has_video for c in clips if c.row == row) else "sound")
-            slot.segment = seq
-            pos = 0
-            for c in sorted([c for c in clips if c.row == row],
-                            key=lambda c: c.offset):
-                start, dur = F(c.offset), F(c.duration)
-                if start > pos:
-                    filler = f.create.Filler("picture" if c.has_video else "sound",
-                                             start - pos)
-                    seq.components.append(filler)
-                src = f.create.SourceMob(c.name)
-                desc = f.create.ImportDescriptor()
-                desc.locator.append(f.create.NetworkLocator(
-                    "file://localhost" + quote(c.path)))
-                src.descriptor = desc
-                f.content.mobs.append(src)
-                sslot = src.create_timeline_slot(edit_rate)
-                sslot.segment = f.create.Sequence(
-                    "picture" if c.has_video else "sound")
-                sc = f.create.SourceClip(start=F(c.trim_in), length=dur,
-                                         mob_id=src.mob_id,
-                                         slot_id=sslot.slot_id,
-                                         media_kind="picture" if c.has_video
-                                         else "sound")
-                seq.components.append(sc)
-                pos = start + dur
+            row_clips = sorted([c for c in clips if c.row == row],
+                               key=lambda c: c.offset)
+            for kind in ("picture", "sound"):
+                kind_clips = [c for c in row_clips
+                              if (kind == "picture" and c.has_video)
+                              or (kind == "sound" and c.has_audio)]
+                if not kind_clips:
+                    continue
+                # split overlaps onto extra slots so nothing shifts
+                lanes = []
+                for c in kind_clips:
+                    for lane in lanes:
+                        if c.offset >= lane[-1].offset + visible_dur(lane[-1]) - 1e-6:
+                            lane.append(c)
+                            break
+                    else:
+                        lanes.append([c])
+                for li, lane in enumerate(lanes):
+                    slot = comp.create_timeline_slot(edit_rate)
+                    slot.name = row + (f" {kind}" if li == 0 else f" {kind}{li+1}")
+                    seq = f.create.Sequence(kind)
+                    slot.segment = seq
+                    pos = 0
+                    for c in lane:
+                        start, dur = F(c.offset), max(1, F(visible_dur(c)))
+                        if start > pos:
+                            seq.components.append(f.create.Filler(kind, start - pos))
+                        src, slots = source_mob(c)
+                        seq.components.append(f.create.SourceClip(
+                            start=F(c.trim_in), length=dur, mob_id=src.mob_id,
+                            slot_id=slots.get(kind, 1), media_kind=kind))
+                        pos = start + dur
     progress(f"AAF -> {out_path}")
     return out_path
 
@@ -2340,7 +2719,7 @@ def import_aaf(path, progress=log):
                             for l in getattr(desc, "locator", []) or []:
                                 loc = l["URLString"].value
                                 break
-                        c = probe(loc.replace("file://localhost", "")) \
+                        c = probe(_resolve_path(loc, Path(path).parent)) \
                             if loc else None
                         if c is None:
                             c = Clip(path=loc or name, name=name,
@@ -2406,10 +2785,61 @@ def import_timeline(path, path_map=None, locked_tracks=(), progress=log):
                 n, d = t.split("/")
                 return float(n) / float(d)
             return float(t or 0)
+        compounds = {}
+        for media in root.iter("media"):
+            first = media.find(".//asset-clip")
+            if first is not None and media.get("id", "").startswith("cmp"):
+                compounds[media.get("id")] = first
+        # multicam angles first (our own export round-trip)
+        mc_done = False
+        for mc in root.iter("multicam"):
+            for angle in mc.iter("mc-angle"):
+                cursor = 0.0
+                for el in list(angle):
+                    dur = secs(el.get("duration"))
+                    off = secs(el.get("offset")) if el.get("offset") else cursor
+                    if el.tag == "asset-clip":
+                        ref = el.get("ref")
+                        start_s = secs(el.get("start"))
+                        if ref in compounds:
+                            inner = compounds[ref]
+                            ref = inner.get("ref")
+                            start_s = secs(inner.get("start"))
+                        name, src = assets.get(ref, (el.get("name"), ""))
+                        p = _resolve_path(src or "", path.parent, path_map)
+                        c = probe(p) if p and Path(p).exists() else None
+                        if c is None:
+                            c = Clip(path=p, name=name or el.get("name", "clip"),
+                                     duration=dur, has_video=True,
+                                     has_audio=True)
+                        c.group = c.row = angle.get("name") or "Angle"
+                        c.offset = off
+                        c.trim_in = start_s
+                        c.trim_out = c.trim_in + dur
+                        c.locked = c.group in locked_tracks
+                        clips.append(c)
+                        mc_done = True
+                    cursor = max(cursor, off + dur)
         lane = 0
-        for spine in root.iter("spine"):
+        spines = root.findall(".//project/sequence/spine") or \
+            list(root.iter("spine"))
+        for spine in spines:
             for el in list(spine):
                 if el.tag not in ("asset-clip", "clip", "mc-clip"):
+                    continue
+                if mc_done and el.tag == "mc-clip":
+                    # angles already imported; still grab connected audio
+                    for sub in el.iter("asset-clip"):
+                        n2, s2 = assets.get(sub.get("ref"), (sub.get("name"), ""))
+                        p2 = _resolve_path(s2 or "", path.parent, path_map)
+                        c2 = probe(p2) if p2 and Path(p2).exists() else None
+                        if c2 is None or c2.has_video:
+                            continue
+                        c2.group = c2.row = f"Lane{sub.get('lane', 'audio')}"
+                        c2.offset = secs(sub.get("offset"))
+                        c2.trim_in = secs(sub.get("start"))
+                        c2.trim_out = c2.trim_in + secs(sub.get("duration"))
+                        clips.append(c2)
                     continue
                 lane += 1
                 name, src = assets.get(el.get("ref"), (el.get("name"), ""))
@@ -2462,7 +2892,7 @@ def import_timeline(path, path_map=None, locked_tracks=(), progress=log):
                 if fe is not None and fe.findtext("pathurl"):
                     url = fe.findtext("pathurl")
                     name = fe.findtext("name") or name
-                key = (fid, ci.findtext("start"))
+                key = (kind, ti, fid, ci.findtext("start"), ci.findtext("in"), ci.findtext("out"))
                 if key in seen:
                     continue
                 seen.add(key)
@@ -2508,7 +2938,7 @@ def load_settings():
 
 def save_settings(data):
     merged = {**load_settings(), **data}
-    SETTINGS_FILE.write_text(json.dumps(merged, indent=2))
+    SETTINGS_FILE.write_text(json.dumps(merged, indent=2, allow_nan=False, default=str))
     return merged
 
 
@@ -2516,7 +2946,7 @@ def save_project(clips, options, out_path):
     data = {"version": 1, "options": options,
             "clips": [{k: v for k, v in c.public().items()
                        if k not in ("tags",)} for c in clips]}
-    Path(out_path).write_text(json.dumps(data, indent=2))
+    Path(out_path).write_text(json.dumps(data, indent=2, allow_nan=False, default=str))
     return out_path
 
 
@@ -2544,6 +2974,12 @@ def watch_folder(folder, out_dir=None, interval=10, progress=log, **run_kw):
                      if p.suffix.lower() in MEDIA_EXTS]
             if len(media) < 2:
                 continue
+            sig1 = [(str(p), p.stat().st_size) for p in media]
+            time.sleep(3)
+            sig2 = [(str(p), p.stat().st_size) for p in media if p.exists()]
+            if sig1 != sig2:
+                progress(f"{sub.name} still copying, waiting")
+                continue
             progress(f"New shoot: {sub.name} ({len(media)} files)")
             try:
                 run(sub, Path(out_dir) / sub.name if out_dir else None,
@@ -2551,8 +2987,7 @@ def watch_folder(folder, out_dir=None, interval=10, progress=log, **run_kw):
                 done.add(key)
                 save_settings({"watch_done": sorted(done)})
             except Exception as e:
-                progress(f"Watch run failed for {sub.name}: {e}")
-                done.add(key)
+                progress(f"Watch run failed for {sub.name}: {e} (will retry)")
         time.sleep(interval)
 
 
@@ -2707,27 +3142,62 @@ def qr_timecode(clip, sample_fps=2.0):
     return None
 
 
+def _tc_label(seconds, fps):
+    """Timecode label; drop-frame only for 29.97/59.94."""
+    fps_r, tb, ntsc = _rate(fps)
+    f = int(round(max(0.0, seconds) * fps_r))
+    drop = ntsc and tb in (30, 60)
+    if drop:
+        d = 2 if tb == 30 else 4
+        frames_per_10min = tb * 600 - d * 9
+        frames_per_min = tb * 60 - d
+        ten = f // frames_per_10min
+        rem = f % frames_per_10min
+        if rem >= tb * 60:
+            mins = 1 + (rem - tb * 60) // frames_per_min
+            f += d * (9 * ten + mins)
+        else:
+            f += d * 9 * ten
+    sep = ";" if drop else ":"
+    return (f"{f // (3600 * tb):02d}:{(f // (60 * tb)) % 60:02d}:"
+            f"{(f // tb) % 60:02d}{sep}{f % tb:02d}")
+
+
 def export_edl(clips, out_path, fps=None, name="SyncingFeeling"):
-    """CMX3600 EDL - Vegas, EDIUS, and anything ancient. One event per clip."""
+    """CMX3600 EDL per row (multicam angles overlap, one sequence each)."""
     if fps is None:
         vids = [c.fps for c in clips if c.has_video and c.fps]
         fps = sorted(vids)[len(vids) // 2] if vids else 25.0
-    fps, tb, ntsc = _rate(fps)
-    def tc(s):
-        f = int(round(s * fps))
-        return (f"{f // (3600 * tb):02d}:{(f // (60 * tb)) % 60:02d}:"
-                f"{(f // tb) % 60:02d}{';' if ntsc else ':'}{f % tb:02d}")
-    lines = [f"TITLE: {name}", f"FCM: {'DROP FRAME' if ntsc else 'NON-DROP FRAME'}", ""]
-    for i, c in enumerate(sorted(clips, key=lambda c: (c.row, c.offset)), 1):
-        kind = "V" if c.has_video else "A"
-        lines.append(f"{i:03d}  AX       {kind}     C        "
-                     f"{tc(c.trim_in)} {tc(c.trim_out or c.duration)} "
-                     f"{tc(c.offset)} {tc(c.offset + c.duration)}")
-        lines.append(f"* FROM CLIP NAME: {c.name}")
-        lines.append(f"* TRACK: {c.row}  METHOD: {c.method}  LABEL: {c.label}")
-    Path(out_path).write_text("\n".join(lines) + "\n")
-    return out_path
-
+    fps_r, tb, ntsc = _rate(fps)
+    drop = ntsc and tb in (30, 60)
+    out_path = Path(out_path)
+    rows = []
+    for c in clips:
+        if c.row not in rows:
+            rows.append(c.row)
+    written = []
+    for ri, row in enumerate(rows):
+        lines = [f"TITLE: {name} - {row}",
+                 f"FCM: {'DROP FRAME' if drop else 'NON-DROP FRAME'}", ""]
+        row_clips = sorted([c for c in clips if c.row == row],
+                           key=lambda c: c.offset)
+        for i, c in enumerate(row_clips, 1):
+            kind = "V" if c.has_video else "A"
+            reel = re.sub(r"[^A-Za-z0-9]", "", Path(c.name).stem)[:8].upper() or "AX"
+            lines.append(f"{i:03d}  {reel:<8s} {kind}     C        "
+                         f"{_tc_label(c.trim_in, fps_r)} "
+                         f"{_tc_label(c.trim_in + visible_dur(c), fps_r)} "
+                         f"{_tc_label(c.offset, fps_r)} "
+                         f"{_tc_label(c.offset + visible_dur(c), fps_r)}")
+            lines.append(f"* FROM CLIP NAME: {c.name}")
+            lines.append(f"* SOURCE FILE: {c.path}")
+            lines.append(f"* TRACK: {c.row}  METHOD: {c.method}  LABEL: {c.label}")
+        dest = out_path if len(rows) == 1 else out_path.with_name(
+            out_path.stem + "-" + re.sub(r"[^A-Za-z0-9]+", "-", row).strip("-")
+            + out_path.suffix)
+        dest.write_text("\n".join(lines) + "\n")
+        written.append(dest)
+    return written[0] if written else out_path
 
 
 # ---------------------------------------------------------------- even more sync methods
@@ -2830,7 +3300,7 @@ def separated_features(clip):
     delta = np.zeros_like(feat)
     delta[:, 3:] = feat[:, 3:] - feat[:, :-3]
     delta = np.clip(delta, -2.0, 2.0)
-    mu, sd = delta.mean(axis=1, keepdims=True), delta.std(axis=1, keepdims=True) + 1e-6
+    mu, sd = delta.mean(axis=1, keepdims=True), np.maximum(delta.std(axis=1, keepdims=True), 0.05)
     clip._sepfeat = ((delta - mu) / sd).astype(np.float32)
     return clip._sepfeat
 
@@ -2873,7 +3343,7 @@ def gyro_series(clip, fps=10.0):
     blocks = np.array_split(arr, n_out)
     series = np.array([b.mean() if len(b) else 0 for b in blocks],
                       dtype=np.float32)[None, :]
-    mu, sd = series.mean(), series.std() + 1e-6
+    mu, sd = series.mean(), max(series.std(), 0.05)
     clip._gyro = ((series - mu) / sd).astype(np.float32)
     return clip._gyro
 
@@ -2931,7 +3401,7 @@ def pitch_vad_series(clip, fps=10.0):
     if len(rows) < 20 or np.mean([r[1] for r in rows]) < 0.05:
         return None
     s = np.array(rows, dtype=np.float32).T
-    mu, sd = s.mean(axis=1, keepdims=True), s.std(axis=1, keepdims=True) + 1e-6
+    mu, sd = s.mean(axis=1, keepdims=True), np.maximum(s.std(axis=1, keepdims=True), 0.05)
     clip._pitch = ((s - mu) / sd).astype(np.float32)
     return clip._pitch
 
@@ -2997,13 +3467,17 @@ def _frames_gray(clip, fps=5.0, w=160, h=90):
          "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo",
          "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
     size, frames = w * h, []
-    while True:
-        buf = proc.stdout.read(size)
-        if len(buf) < size:
-            break
-        frames.append(np.frombuffer(buf, dtype=np.uint8).reshape(h, w)
-                      .astype(np.float32))
-    proc.wait()
+    try:
+        while True:
+            buf = proc.stdout.read(size)
+            if len(buf) < size:
+                break
+            frames.append(np.frombuffer(buf, dtype=np.uint8).reshape(h, w)
+                          .astype(np.float32))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
     return frames
 
 
@@ -3013,7 +3487,7 @@ def _norm_series(rows):
         s = s[None, :]
     else:
         s = s.T
-    mu, sd = s.mean(axis=1, keepdims=True), s.std(axis=1, keepdims=True) + 1e-6
+    mu, sd = s.mean(axis=1, keepdims=True), np.maximum(s.std(axis=1, keepdims=True), 0.05)
     return ((s - mu) / sd).astype(np.float32)
 
 
@@ -3209,7 +3683,7 @@ def stereo_series(clip):
         return None
     proc = subprocess.run(
         ["ffmpeg", "-v", "quiet", "-i", clip.path, "-vn", "-ac", "2",
-         "-ar", "16000", "-f", "s16le", "-"], capture_output=True)
+         "-ar", "16000", "-f", "s16le", "-"], capture_output=True, timeout=3600)
     raw = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float64)
     if len(raw) < 32000:
         return None
@@ -3277,7 +3751,7 @@ def best_channel(clip):
     proc = subprocess.run(
         ["ffmpeg", "-v", "quiet", "-i", clip.path, "-vn",
          "-ac", str(min(clip.channels, 8)), "-ar", "8000",
-         "-f", "s16le", "-"], capture_output=True)
+         "-f", "s16le", "-"], capture_output=True, timeout=3600)
     raw = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float64)
     ch = min(clip.channels, 8)
     if len(raw) < ch * 8000:
@@ -3327,28 +3801,29 @@ def smartswitch_cuts(clips, segment=2.0):
             rows.setdefault(c.row, []).append(c)
     if len(rows) < 2:
         return []
-    end = max(c.offset + c.duration for c in clips)
+    end = max(c.offset + visible_dur(c) for c in clips)
     series = {}
     for row, rclips in rows.items():
         for c in rclips:
             s = face_series(c)
             if s is not None:
-                series[row] = (c, s[1])       # face area row, 2 fps
-    cuts, current, start = [], None, 0.0
-    t = 0.0
+                series.setdefault(row, []).append((c, s[1]))
+    cuts, current = [], None
+    t = min((c.offset for c in clips if c.has_video), default=0.0)
+    start = t
     while t < end:
         best_row, best_score = None, -1
         for row, rclips in rows.items():
             rolling = [c for c in rclips
-                       if c.offset <= t < c.offset + c.duration]
+                       if c.offset <= t < c.offset + visible_dur(c)]
             if not rolling:
                 continue
             score = 0.1
-            if row in series:
-                c, area = series[row]
-                idx = int((t - c.offset) * 2)
-                if 0 <= idx < len(area):
-                    score += float(area[idx])
+            for c, area in series.get(row, []):
+                if c.offset <= t < c.offset + visible_dur(c):
+                    idx = int((t - c.offset + c.trim_in) * 2)
+                    if 0 <= idx < len(area):
+                        score += float(area[idx])
             if score > best_score:
                 best_row, best_score = row, score
         if best_row != current:
@@ -3379,7 +3854,7 @@ def export_smartswitch(clips, out_path, fps=25.0):
     items = []
     for a, b, row in cuts:
         for c in by_row.get(row, []):
-            if c.offset <= a < c.offset + c.duration:
+            if c.offset <= a < c.offset + visible_dur(c):
                 items.append((a, b, c))
                 break
     if not items:
@@ -3390,8 +3865,9 @@ def export_smartswitch(clips, out_path, fps=25.0):
     for a, b, c in items:
         d = _copy.copy(c)
         d.offset = a
-        d.trim_in = a - c.offset
-        d.trim_out = b - c.offset
+        d.trim_in = c.trim_in + (a - c.offset)
+        d.trim_out = min(c.trim_in + (b - c.offset),
+                         c.trim_in + visible_dur(c))
         d.row = d.group = "SmartSwitch"
         trimmed.append(d)
     export_xml(trimmed, out_path, fps=fps, name="SyncingFeeling SmartSwitch")
@@ -3477,14 +3953,14 @@ def qc_clip(clip):
         r = subprocess.run(
             ["ffmpeg", "-v", "info", "-i", clip.path, "-an",
              "-vf", "blackdetect=d=0.5:pix_th=0.10,freezedetect=n=0.003:d=2",
-             "-f", "null", "-"], capture_output=True, text=True)
+             "-f", "null", "-"], capture_output=True, text=True, timeout=3600)
         qc["black_spans"] = len(re.findall(r"black_start", r.stderr))
         qc["freeze_spans"] = len(re.findall(r"freeze_start", r.stderr))
     if clip.has_audio:
         r = subprocess.run(
             ["ffmpeg", "-v", "info", "-i", clip.path, "-vn",
              "-af", "silencedetect=n=-45dB:d=2,loudnorm=print_format=json",
-             "-f", "null", "-"], capture_output=True, text=True)
+             "-f", "null", "-"], capture_output=True, text=True, timeout=3600)
         qc["silence_spans"] = len(re.findall(r"silence_start", r.stderr))
         m = re.search(r'"input_i"\s*:\s*"(-?[\d.]+)"', r.stderr)
         qc["lufs"] = float(m.group(1)) if m else None
@@ -3523,20 +3999,19 @@ def export_otio(clips, out_path, fps=25.0, name="SyncingFeeling"):
             if c.offset > cursor + 0.001:
                 children.append({"OTIO_SCHEMA": "Gap.1", "name": "gap",
                                  "source_range": tr(0, c.offset - cursor)})
-            dur = c.duration - c.trim_in - max(0.0, c.duration - c.trim_out) \
-                if c.trim_out else c.duration - c.trim_in
+            dur = visible_dur(c)
             children.append({
                 "OTIO_SCHEMA": "Clip.2", "name": c.name,
                 "source_range": tr(c.trim_in, max(dur, 0.04)),
                 "media_references": {"DEFAULT_MEDIA": {
                     "OTIO_SCHEMA": "ExternalReference.1",
-                    "target_url": Path(c.path).as_uri(),
+                    "target_url": Path(c.path).resolve().as_uri(),
                     "available_range": tr(0, c.duration)}},
                 "active_media_reference_key": "DEFAULT_MEDIA",
                 "metadata": {"syncingfeeling": {"method": c.method,
                                           "confidence": c.confidence,
                                           "label": c.label}}})
-            cursor = c.offset + max(dur, 0.04)
+            cursor = max(cursor, c.offset + max(dur, 0.04))
         tracks.append({"OTIO_SCHEMA": "Track.1", "name": row,
                        "kind": "Video" if any(c.has_video for c in rows[row])
                        else "Audio", "children": children})
@@ -3544,7 +4019,7 @@ def export_otio(clips, out_path, fps=25.0, name="SyncingFeeling"):
            "global_start_time": rt(0),
            "tracks": {"OTIO_SCHEMA": "Stack.1", "name": "tracks",
                       "children": tracks}}
-    Path(out_path).write_text(json.dumps(doc, indent=2))
+    Path(out_path).write_text(json.dumps(doc, indent=2, allow_nan=False))
     return out_path
 
 
@@ -3555,15 +4030,10 @@ def export_ale(clips, out_path, fps=25.0):
              "Name\tStart\tEnd\tDuration\tCamera\tMethod\tConfidence",
              "", "Data"]
     for c in sorted(clips, key=lambda x: (x.row, x.offset)):
-        def tc(s):
-            f = int(round(s * fps))
-            return (f"{f // int(fps * 3600):02d}:"
-                    f"{(f // int(fps * 60)) % 60:02d}:"
-                    f"{(f // int(fps)) % 60:02d}:{f % int(fps):02d}")
-        lines.append("\t".join([c.name, tc(c.offset),
-                                tc(c.offset + c.duration),
-                                tc(c.duration), c.row, c.method,
-                                f"{c.confidence:.2f}"]))
+        lines.append("\t".join([c.name, _tc_label(c.offset, fps),
+                                _tc_label(c.offset + visible_dur(c), fps),
+                                _tc_label(visible_dur(c), fps), c.row,
+                                c.method, f"{c.confidence:.2f}"]))
     Path(out_path).write_text("\n".join(lines) + "\n")
     return out_path
 
@@ -3577,7 +4047,7 @@ def silence_cuts(clips, out_path, threshold_db=-45, min_silence=1.0):
     r = subprocess.run(
         ["ffmpeg", "-v", "info", "-i", ref.path, "-vn",
          "-af", f"silencedetect=n={threshold_db}dB:d={min_silence}",
-         "-f", "null", "-"], capture_output=True, text=True)
+         "-f", "null", "-"], capture_output=True, text=True, timeout=3600)
     starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", r.stderr)]
     ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", r.stderr)]
     with open(out_path, "w", newline="") as fh:
@@ -3629,18 +4099,19 @@ def contact_sheet(clips, out_path):
     if not vids:
         return None
     start = max(c.offset for c in vids)
-    end = min(c.offset + c.duration for c in vids)
+    end = min(c.offset + visible_dur(c) for c in vids)
     t = (start + end) / 2 if end > start else vids[0].offset + 1
     thumbs = []
     tmp = Path(out_path).parent / ".syncingfeeling-thumbs"
     tmp.mkdir(exist_ok=True)
     for i, c in enumerate(vids[:12]):
-        thumb = tmp / f"thumb{i}.jpg"
-        subprocess.run(["ffmpeg", "-y", "-v", "quiet",
-                        "-ss", str(max(0, t - c.offset)), "-i", c.path,
-                        "-frames:v", "1", "-vf", "scale=320:-2", str(thumb)],
-                       capture_output=True)
-        if thumb.exists():
+        thumb = hashed_dest(tmp, c, ".jpg", f"{t - c.offset:.2f}")
+        if atomic_ffmpeg(["ffmpeg", "-y", "-v", "quiet",
+                          "-ss", str(max(0, t - c.offset + c.trim_in)),
+                          "-i", c.path, "-frames:v", "1", "-vf",
+                          "scale=320:180:force_original_aspect_ratio=decrease,"
+                          "pad=320:180:(ow-iw)/2:(oh-ih)/2", "{OUT}"],
+                         thumb) is not None:
             thumbs.append(thumb)
     if not thumbs:
         return None
@@ -3651,11 +4122,12 @@ def contact_sheet(clips, out_path):
         inputs += ["-i", str(th)]
     layout = "|".join(f"{(i % cols) * 320}_{(i // cols) * 180}"
                        for i in range(len(thumbs)))
-    subprocess.run(["ffmpeg", "-y", "-v", "quiet", *inputs,
-                    "-filter_complex",
-                    f"xstack=inputs={len(thumbs)}:layout={layout}",
-                    str(out_path)], capture_output=True)
-    return out_path if Path(out_path).exists() else None
+    Path(out_path).unlink(missing_ok=True)
+    made = atomic_ffmpeg(["ffmpeg", "-y", "-v", "quiet", *inputs,
+                          "-filter_complex",
+                          f"xstack=inputs={len(thumbs)}:layout={layout}",
+                          "{OUT}"], out_path)
+    return out_path if made else None
 
 
 def duplicate_takes(clips):
@@ -3664,11 +4136,17 @@ def duplicate_takes(clips):
     by_group = {}
     for c in clips:
         by_group.setdefault(c.group, []).append(c)
+    checked = 0
     for group, gclips in by_group.items():
+        if len(gclips) > 60:
+            continue
         for i, a in enumerate(gclips):
             for b in gclips[i + 1:]:
-                if abs(a.duration - b.duration) > 2:
+                if abs(a.duration - b.duration) > 2 or a.duration > 1800:
                     continue
+                checked += 1
+                if checked > 400:
+                    return notes
                 fa, fb = audio_features(a), audio_features(b)
                 if not (fa.shape[1] and fb.shape[1]):
                     continue
@@ -3691,7 +4169,7 @@ def optional_heavy_status():
             return False
     return {name: _has(mod) for name, mod in
             [("syncnet", "syncnet_python"), ("demucs", "demucs"),
-             ("pyannote", "pyannote.audio"), ("whisperx", "whisperx"),
+             ("pyannote", "pyannote.audio"),
              ("mediapipe", "mediapipe"), ("clip", "open_clip"),
              ("deepfilternet", "df")]}
 
@@ -3703,7 +4181,7 @@ def demucs_vocals(clip, out_dir):
     import shutil
     if not shutil.which("demucs") or not clip.has_audio:
         return None
-    cache = Path(out_dir) / "demucs" / Path(clip.name).stem
+    cache = Path(out_dir) / "demucs" / hashed_dest(Path(out_dir), clip, "", "demucs").name
     vocals = cache / "vocals.wav"
     if vocals.exists():
         return str(vocals)
@@ -3812,7 +4290,7 @@ def deepfilter_denoise(clip, out_dir):
         return None
     cache = Path(out_dir) / "deepfilter"
     cache.mkdir(parents=True, exist_ok=True)
-    wav = cache / (Path(clip.name).stem + ".wav")
+    wav = hashed_dest(cache, clip, ".wav", "deepfilter")
     if not wav.exists():
         subprocess.run(["ffmpeg", "-y", "-v", "quiet", "-i", clip.path,
                         "-vn", "-ar", "48000", str(wav)], capture_output=True)
@@ -3840,6 +4318,8 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
         preset="mixed", smartswitch=False, export_otio_file=False,
         export_ale_file=False, qc=False, silence_cut_list=False,
         contact=False):
+    if fps is not None and (not math.isfinite(fps) or fps <= 0 or fps > 240):
+        raise ValueError(f"Invalid fps: {fps}")
     if preset == "speech":
         threshold = min(threshold, 0.06)
     elif preset == "music":
@@ -3852,6 +4332,9 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
     out_dir = Path(out_dir).expanduser() if out_dir else (
         folder.parent / "SyncingFeeling-output" if is_timeline or len(folders) > 1
         else folder / "SyncingFeeling-output")
+    if not is_timeline and out_dir.resolve() == folder.resolve():
+        out_dir = folder / "SyncingFeeling-output"
+        progress(f"Output folder cannot be the shoot folder; using {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     global CACHE_DIR
     CACHE_DIR = str(out_dir / ".syncingfeeling-cache") if cache else None
@@ -3901,11 +4384,19 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
           forbidden_pairs=forbidden_pairs,
           forbidden_shifts=forbidden_shifts, stages_out=stages_out,
           methods=methods, markers=markers, ignore_hours=ignore_hours)
-    if audio_offset_frames and fps:
+    if audio_offset_frames:
+        off_fps = fps
+        if not off_fps:
+            vids = [c.fps for c in clips if c.has_video and c.fps]
+            off_fps = sorted(vids)[len(vids) // 2] if vids else 25.0
         for c in clips:
             if not c.has_video:
-                c.offset += audio_offset_frames / fps
+                c.offset += audio_offset_frames / off_fps
                 c.notes.append(f"audio offset {audio_offset_frames:+d} frames")
+    if clips and min(c.offset for c in clips) < 0:
+        shift = -min(c.offset for c in clips)
+        for c in clips:
+            c.offset += shift
     assign_rows(clips)
     if takes:
         mark_takes(clips)
@@ -3954,7 +4445,8 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
                                f"(A/B against original)")
     if bake:
         bake_media(clips, out_dir, progress)
-    stem = template or ("syncingfeeling-" +
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", template).strip("-.") if template else ""
+    stem = stem or ("syncingfeeling-" +
                         re.sub(r"[^A-Za-z0-9]+", "-", folder.stem).strip("-"))
     xml_path = out_dir / f"{stem}.xml"
     used_fps = export_xml(clips, xml_path, fps=fps, name=f"SyncingFeeling {folder.name}",
@@ -3973,36 +4465,48 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
                        name=f"SyncingFeeling {folder.name}", progress=progress)
         except Exception as e:
             progress(f"AAF export failed ({e}) - XML exports still written")
+    def _optional(label, fn):
+        try:
+            return fn()
+        except Exception as e:
+            progress(f"{label} failed ({e}) - other exports still written")
+            return None
     if export_edl_file:
-        export_edl(clips, out_dir / f"{stem}.edl", fps=fps,
-                   name=f"SyncingFeeling {folder.name}")
+        _optional("EDL", lambda: export_edl(
+            clips, out_dir / f"{stem}.edl", fps=used_fps,
+            name=f"SyncingFeeling {folder.name}"))
         progress(f"EDL (Vegas/EDIUS) -> {out_dir / (stem + '.edl')}")
     if smartswitch:
-        ss = export_smartswitch(clips, out_dir / f"{stem}-smartswitch.xml",
-                                fps=fps or 25.0)
+        ss = _optional("SmartSwitch", lambda: export_smartswitch(
+            clips, out_dir / f"{stem}-smartswitch.xml", fps=used_fps))
         progress(f"SmartSwitch first pass -> {ss}" if ss
                  else "SmartSwitch: fewer than 2 video angles, skipped")
     if export_otio_file:
-        export_otio(clips, out_dir / f"{stem}.otio", fps=fps or 25.0,
-                    name=f"SyncingFeeling {folder.name}")
+        _optional("OTIO", lambda: export_otio(
+            clips, out_dir / f"{stem}.otio", fps=used_fps,
+            name=f"SyncingFeeling {folder.name}"))
         progress(f"OTIO -> {out_dir / (stem + '.otio')}")
     if export_ale_file:
-        export_ale(clips, out_dir / f"{stem}.ale", fps=fps or 25.0)
+        _optional("ALE", lambda: export_ale(
+            clips, out_dir / f"{stem}.ale", fps=used_fps))
         progress(f"ALE -> {out_dir / (stem + '.ale')}")
     if qc:
-        report = {c.name: {**qc_clip(c), **colour_stats(c)} for c in clips}
-        (out_dir / f"{stem}-qc.json").write_text(json.dumps(report, indent=2))
+        report = {c.path: {**qc_clip(c), **colour_stats(c)} for c in clips}
+        (out_dir / f"{stem}-qc.json").write_text(
+            json.dumps(report, indent=2, allow_nan=False))
         progress(f"QC report -> {out_dir / (stem + '-qc.json')}")
     if silence_cut_list:
-        sc = silence_cuts(clips, out_dir / f"{stem}-silence-cuts.csv")
+        sc = _optional("Silence cuts", lambda: silence_cuts(
+            clips, out_dir / f"{stem}-silence-cuts.csv"))
         progress(f"Silence cuts -> {sc}" if sc else "Silence cuts: no audio")
     if contact:
-        cs = contact_sheet(clips, out_dir / f"{stem}-contact.jpg")
+        cs = _optional("Contact sheet", lambda: contact_sheet(
+            clips, out_dir / f"{stem}-contact.jpg"))
         progress(f"Contact sheet -> {cs}" if cs else "Contact sheet failed")
-    srt = synced_srt(clips, out_dir, stem)
+    srt = _optional("SRT", lambda: synced_srt(clips, out_dir, stem))
     if srt:
         progress(f"Synced subtitles -> {srt}")
-    for note in duplicate_takes(clips):
+    for note in _optional("Duplicate check", lambda: duplicate_takes(clips)) or []:
         progress(f"Duplicate check: {note}")
     write_reports(clips, out_dir, stem)
     save_project(clips, {"folder": str(folder), "fps": fps},
@@ -4123,12 +4627,13 @@ def main(argv=None):
               export_otio_file=a.otio, export_ale_file=a.ale, qc=a.qc,
               silence_cut_list=a.silence_cuts, contact=a.contact_sheet)
     if a.clear_cache:
-        import glob as _glob
         n = 0
-        for f in _glob.glob(str(Path.home() / "**" / ".syncingfeeling-cache" / "*.npz"),
-                            recursive=True):
-            if time.time() - os.path.getmtime(f) > 30 * 86400:
-                os.unlink(f); n += 1
+        roots = [Path(f).expanduser() for f in a.folder] or [Path.cwd()]
+        for root in roots:
+            for cache_dir in root.rglob(".syncingfeeling-cache"):
+                for f in cache_dir.glob("*.npz"):
+                    if time.time() - f.stat().st_mtime > 30 * 86400:
+                        f.unlink(); n += 1
         print(f"Cleared {n} old cache file(s)")
         return 0
     if a.watch:
