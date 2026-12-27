@@ -2,7 +2,7 @@
 
 Syncs everything: every camera, every recorder, every editor.
 27 sync methods, true multicam for Resolve, exports for Premiere,
-Final Cut, Avid, Vegas, EDIUS and OTIO. Formerly PoorSync, briefly Eurydisync.
+Final Cut, Avid, Vegas, EDIUS and OTIO.
 
 PluralEyes replacement for DaVinci Resolve. Syncs multicam + recorder clips
 with no timecode and no clap, exports a Resolve timeline (FCP7 XML).
@@ -12,6 +12,13 @@ with no timecode and no clap, exports a Resolve timeline (FCP7 XML).
 Double-click `start.command`. First run sets up a local venv (numpy + OpenCV)
 and needs ffmpeg (`brew install ffmpeg`). Browser opens at 127.0.0.1:8791.
 Nothing leaves the machine.
+
+If macOS says Apple could not verify `start.command` is free of malware,
+that is Gatekeeper on an unsigned download, not a detection. Right-click
+(or Control-click) `start.command`, choose **Open**, then **Open** again.
+That whitelists it permanently. Or System Settings > Privacy & Security >
+**Open Anyway**. Cloning with git instead of downloading a zip avoids the
+quarantine flag entirely.
 
 CLI instead: `.venv/bin/python syncingfeeling.py /path/to/shoot --fps 25`
 
