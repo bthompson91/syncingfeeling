@@ -31,6 +31,7 @@ from urllib.parse import quote
 
 # bundled ffmpeg/ffprobe in ./bin win over a missing system install
 _bin = Path(__file__).resolve().parent / "bin"
+HWACCEL = ["-hwaccel", "videotoolbox"] if sys.platform == "darwin" else []
 for _extra in (str(_bin), "/opt/homebrew/bin", "/usr/local/bin"):
     if Path(_extra).exists():
         os.environ["PATH"] = _extra + os.pathsep + os.environ.get("PATH", "")
@@ -504,7 +505,7 @@ def face_series(clip, fps=2.0):
         return None
     pix = "bgr24" if detector is not None else "gray"
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "quiet", "-i", clip.path, "-an",
+        ["ffmpeg", "-v", "quiet", *HWACCEL, "-i", clip.path, "-an",
          "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo",
          "-pix_fmt", pix, "-"],
         stdout=subprocess.PIPE)
@@ -553,6 +554,11 @@ def _series_score(a, b, lag_s, fps):
 
 
 # ---------------------------------------------------------------- scoring
+def _down(feat, step=10):
+    n = feat.shape[1] // step
+    return feat[:, :n * step].reshape(feat.shape[0], n, step).mean(axis=2)
+
+
 def pair_candidates(a, b, faces=False, accuracy=3, order="auto"):
     """Scored candidate offsets for b relative to a. Best first."""
     fa, fb = audio_features(a), audio_features(b)
@@ -560,9 +566,32 @@ def pair_candidates(a, b, faces=False, accuracy=3, order="auto"):
         return []
     frac = {1: 0.5, 2: 0.42, 3: 0.35, 4: 0.25, 5: 0.15}.get(accuracy, 0.35)
     min_ov = int(max(3.0, min(15.0, frac * min(a.duration, b.duration))) * FEAT_FPS)
-    R, k0 = _xcorr(fa, fb)
-    cands = _peaks(R, k0, fa.shape[1], fb.shape[1], max(min_ov, 100),
-                   top=4 + accuracy * 2)
+    if min(fa.shape[1], fb.shape[1]) > 60000:      # >10 min: coarse search first
+        ca, cb = _down(fa), _down(fb)
+        R, k0 = _xcorr(ca, cb)
+        coarse = _peaks(R, k0, ca.shape[1], cb.shape[1],
+                        max(min_ov // 10, 50), top=4 + accuracy * 2)
+        cands = []
+        for c in coarse:                            # refine each at full rate
+            lag = int(round(c["lag_s"] * FEAT_FPS))
+            best = None
+            for d in range(-15, 16):
+                k = lag + d
+                lo, hi = max(0, k), min(fa.shape[1], k + fb.shape[1])
+                if hi - lo < max(min_ov, 100):
+                    continue
+                score = float((fa[:, lo:hi] * fb[:, lo - k:hi - k]).sum()
+                              / ((hi - lo) * BANDS))
+                if best is None or score > best[0]:
+                    best = (score, k, hi - lo)
+            if best:
+                cands.append({"lag_s": best[1] / FEAT_FPS, "audio": best[0],
+                              "overlap_s": best[2] / FEAT_FPS})
+        cands.sort(key=lambda c: -c["audio"])
+    else:
+        R, k0 = _xcorr(fa, fb)
+        cands = _peaks(R, k0, fa.shape[1], fb.shape[1], max(min_ov, 100),
+                       top=4 + accuracy * 2)
     if not cands:
         return []
     # file-time prior: strong for tag/filename, weak for mtime
@@ -651,7 +680,7 @@ def visual_series(clip, fps=5.0):
         return None
     w, h = 160, 90
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "quiet", "-i", clip.path, "-an",
+        ["ffmpeg", "-v", "quiet", *HWACCEL, "-i", clip.path, "-an",
          "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo",
          "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
     rows, prev, prev_mean = [], None, None
@@ -699,7 +728,7 @@ def mouth_series(clip, fps=10.0):
     h = max(2, int(round(w * clip.height / max(clip.width, 1))) // 2 * 2)
     detector = cv2.FaceDetectorYN.create(str(model), "", (w, h), 0.6, 0.3, 5000)
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "quiet", "-i", clip.path, "-an",
+        ["ffmpeg", "-v", "quiet", *HWACCEL, "-i", clip.path, "-an",
          "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo",
          "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE)
     rows, prev_crop = [], None
@@ -923,9 +952,14 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
     clips[ref].method, clips[ref].confidence = "reference", 1.0
     progress(f"Reference: {clips[ref].name} ({clips[ref].duration:.0f}s)")
 
+    # analyse every clip's audio in parallel (ffmpeg + FFT release the GIL)
+    from concurrent.futures import ThreadPoolExecutor
+    progress(f"Analysing audio: {n} clips")
+    with ThreadPoolExecutor(max_workers=min(8, n)) as pool:
+        list(pool.map(audio_features, clips))
     edges = {}   # (i,j) -> candidate dict for j relative to i
     pairs = [(i, j) for i in range(n) for j in range(n) if i != j]
-    if n > 40:
+    if n > 12:
         # prune: only pairs whose file times could overlap within 2 h,
         # plus same-group neighbours. Wrong-clock clips still get neighbours.
         keep = []
@@ -2607,7 +2641,7 @@ def qr_timecode(clip, sample_fps=2.0):
     w = 640
     h = max(2, int(round(w * clip.height / max(clip.width, 1))) // 2 * 2)
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "quiet", "-i", clip.path, "-an",
+        ["ffmpeg", "-v", "quiet", *HWACCEL, "-i", clip.path, "-an",
          "-vf", f"fps={sample_fps},scale={w}:{h}", "-f", "rawvideo",
          "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
     detector = cv2.QRCodeDetector()
@@ -2689,7 +2723,7 @@ def face_identity_series(clip, fps=2.0):
                                          0.6, 0.3, 5000)
     recognizer = cv2.FaceRecognizerSF.create(str(rec_model), "")
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "quiet", "-i", clip.path, "-an",
+        ["ffmpeg", "-v", "quiet", *HWACCEL, "-i", clip.path, "-an",
          "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo",
          "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE)
     rows, size = [], w * h * 3
@@ -2876,7 +2910,7 @@ def flicker_phase(clip):
         return None
     w, h = 64, 36
     proc = subprocess.run(
-        ["ffmpeg", "-v", "quiet", "-i", clip.path, "-an",
+        ["ffmpeg", "-v", "quiet", *HWACCEL, "-i", clip.path, "-an",
          "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
         capture_output=True)
     size = w * h
@@ -2923,7 +2957,7 @@ def tdoa_notes(clips):
 # ---------------------------------------------------------------- cooked-up sync methods
 def _frames_gray(clip, fps=5.0, w=160, h=90):
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "quiet", "-i", clip.path, "-an",
+        ["ffmpeg", "-v", "quiet", *HWACCEL, "-i", clip.path, "-an",
          "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo",
          "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
     size, frames = w * h, []
@@ -2968,7 +3002,7 @@ def exposure_series(clip, fps=5.0):
         return None
     w, h = 80, 45
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "quiet", "-i", clip.path, "-an",
+        ["ffmpeg", "-v", "quiet", *HWACCEL, "-i", clip.path, "-an",
          "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo",
          "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
     size, rows = w * h * 3, []
@@ -3032,7 +3066,7 @@ def head_pose_series(clip, fps=2.0):
     h = max(2, int(round(w * clip.height / max(clip.width, 1))) // 2 * 2)
     detector = cv2.FaceDetectorYN.create(str(model), "", (w, h), 0.6, 0.3, 5000)
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "quiet", "-i", clip.path, "-an",
+        ["ffmpeg", "-v", "quiet", *HWACCEL, "-i", clip.path, "-an",
          "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo",
          "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE)
     rows, size = [], w * h * 3
