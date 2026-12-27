@@ -197,7 +197,7 @@ async function pick(id){const multi=id==='folder';
   encodeURIComponent(multi?'Choose shoot folder(s)':'Choose the output folder'));
  const d=await r.json();
  if(d.paths&&d.paths.length){const el=$(id);
-  el.value=multi&&el.value.trim()?el.value.trim()+'\n'+d.paths.join('\n'):d.paths.join('\n');}
+  const NL=String.fromCharCode(10);el.value=multi&&el.value.trim()?el.value.trim()+NL+d.paths.join(NL):d.paths.join(NL);}
  else if(d.error)alert(d.error);}
 $('choose').onclick=()=>pick('folder');
 $('chooseout').onclick=()=>pick('out');
