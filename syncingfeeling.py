@@ -145,11 +145,19 @@ def probe(path):
         capture_output=True, text=True)
     if out.returncode != 0:
         return None
-    info = json.loads(out.stdout or "{}")
+    try:
+        info = json.loads(out.stdout or "{}")
+    except ValueError:
+        return None
     fmt = info.get("format", {})
     tags = {k.lower(): v for k, v in fmt.get("tags", {}).items()}
     c = Clip(path=str(path), name=Path(path).name)
-    c.duration = float(fmt.get("duration") or 0)
+    try:
+        c.duration = float(fmt.get("duration") or 0)
+    except ValueError:
+        c.duration = 0.0
+    if not math.isfinite(c.duration):
+        c.duration = 0.0
     for st in info.get("streams", []):
         stags = {k.lower(): v for k, v in st.get("tags", {}).items()}
         tags = {**stags, **tags}
@@ -584,8 +592,9 @@ def pair_candidates(a, b, faces=False, accuracy=3, order="auto"):
                 lo, hi = max(0, k), min(fa.shape[1], k + fb.shape[1])
                 if hi - lo < max(min_ov, 100):
                     continue
-                score = float((fa[:, lo:hi] * fb[:, lo - k:hi - k]).sum()
-                              / ((hi - lo) * BANDS))
+                wlo, whi = lo, min(hi, lo + 12000)   # score on <=120 s window
+                score = float((fa[:, wlo:whi] * fb[:, wlo - k:whi - k]).sum()
+                              / ((whi - wlo) * BANDS))
                 if best is None or score > best[0]:
                     best = (score, k, hi - lo)
             if best:
@@ -3872,10 +3881,7 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
     progress(f"Found {len(clips)} clips in "
              f"{len({c.group for c in clips})} group(s): "
              + ", ".join(sorted({c.group for c in clips})))
-    for c in clips:
-        audio_features(c)
-        if c.has_audio and c._feat.shape[1] == 0:
-            c.notes.append("no usable scratch audio (silent or near-silent)")
+    # audio analysis happens in parallel inside align()
     global TRANSCRIPT_CACHE, TRANSCRIPT_MODEL
     TRANSCRIPT_MODEL = transcript_model
     TRANSCRIPT_CACHE = str(out_dir / "transcripts") if transcript else None

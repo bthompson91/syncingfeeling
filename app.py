@@ -486,7 +486,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _local_ok(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        if host not in ("127.0.0.1", "localhost", "[::1]"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin and not origin.startswith(("http://127.0.0.1", "http://localhost")):
+            return False
+        return True
+
     def do_GET(self):
+        if not self._local_ok():
+            return self.send_error(403)
         u = urlparse(self.path)
         if u.path == "/":
             body = PAGE.encode()
@@ -499,7 +510,8 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/choose":
             q = parse_qs(u.query)
             multi = q.get("multi", ["0"])[0] == "1"
-            prompt = q.get("prompt", ["Choose a folder"])[0]
+            prompt = ("Choose shoot folder(s)" if multi
+                      else "Choose the output folder")
             if platform.system() != "Darwin":
                 # folder picker: Mac osascript, Windows/Linux via tkinter if present
                 try:
@@ -612,6 +624,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if not self._local_ok():
+            return self.send_error(403)
         if urlparse(self.path).path == "/action":
             d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             try:
