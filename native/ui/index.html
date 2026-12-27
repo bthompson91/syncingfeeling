@@ -77,6 +77,30 @@
     <label><input type="checkbox" id="drift" checked> Measure drift</label>
     <label><input type="checkbox" id="transcript"> Transcript assist</label>
   </div>
+  <details style="margin-top:12px"><summary style="cursor:pointer;color:#e8c476">Advanced</summary>
+  <div class="row" style="margin-top:10px;flex-wrap:wrap;gap:8px 18px">
+    <label><input type="checkbox" class="adv" value="--transcode-silly"> Rewrap/transcode silly formats (rewrap preferred)</label>
+    <label><input type="checkbox" class="adv" value="--fix-fps"> Fix fps per track</label>
+    <label><input type="checkbox" class="adv" value="--correct-drift"> Correct drift in XML</label>
+    <label><input type="checkbox" class="adv" value="--replace-audio"> Replaced audio angles</label>
+    <label><input type="checkbox" class="adv" value="--replaced-compounds"> Replaced-audio compounds</label>
+    <label><input type="checkbox" class="adv" value="--aaf"> AAF export</label>
+    <label><input type="checkbox" class="adv" value="--edl"> EDL export</label>
+    <label><input type="checkbox" class="adv" value="--otio"> OTIO export</label>
+    <label><input type="checkbox" class="adv" value="--ale"> ALE export</label>
+    <label><input type="checkbox" class="adv" value="--qc"> QC report</label>
+    <label><input type="checkbox" class="adv" value="--bake"> Bake good-audio media</label>
+    <label><input type="checkbox" class="adv" value="--drift-render"> Render drift-corrected audio</label>
+    <label><input type="checkbox" class="adv" value="--join-spanned"> Join spanned clips</label>
+    <label><input type="checkbox" class="adv" value="--takes"> Takes mode</label>
+    <label><input type="checkbox" class="adv" value="--remove-common-gaps"> Remove common gaps</label>
+    <label><input type="checkbox" class="adv" value="--trim-recorder"> Trim recorder to coverage</label>
+    <label><input type="checkbox" class="adv" value="--prefer-proxies"> Prefer proxies</label>
+    <label><input type="checkbox" class="adv" value="--last-try"> Last-try pass</label>
+    <label><input type="checkbox" class="adv" value="--smartswitch"> SmartSwitch cut</label>
+    <label><input type="checkbox" class="adv" value="--silence-cuts"> Silence cut list</label>
+    <label><input type="checkbox" class="adv" value="--contact-sheet"> Contact sheet</label>
+  </div></details>
   <div class="row" style="margin-top:16px">
     <button id="run">Sync</button>
     <button class="ghost" id="cancel" disabled>Cancel</button>
@@ -181,7 +205,8 @@ el("run").onclick = function () {
     group: el("group").value,
     faces: el("faces").checked,
     drift: el("drift").checked,
-    transcript: el("transcript").checked
+    transcript: el("transcript").checked,
+    extra: Array.from(document.querySelectorAll(".adv:checked")).map(function (c) { return c.value; })
   }).then(function (r) {
     el("run").disabled = false;
     el("cancel").disabled = true;

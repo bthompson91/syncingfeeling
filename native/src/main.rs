@@ -149,6 +149,7 @@ async fn run_sync(
     faces: bool,
     drift: bool,
     transcript: bool,
+    extra: Vec<String>,
 ) -> Result<RunResult, String> {
     if folders.is_empty() {
         return Err("Add at least one shoot folder.".into());
@@ -180,6 +181,21 @@ async fn run_sync(
     }
     if transcript {
         cmd.arg("--transcript");
+    }
+    // advanced toggles, allowlisted flags only
+    const ALLOWED: &[&str] = &[
+        "--transcode-silly", "--fix-fps", "--correct-drift", "--aaf",
+        "--edl", "--otio", "--ale", "--qc", "--replace-audio",
+        "--replaced-compounds", "--bake", "--drift-render",
+        "--join-spanned", "--takes", "--remove-common-gaps",
+        "--trim-recorder", "--prefer-proxies", "--last-try",
+        "--smartswitch", "--silence-cuts", "--contact-sheet",
+        "--metadata", "--storyline",
+    ];
+    for flag in &extra {
+        if ALLOWED.contains(&flag.as_str()) {
+            cmd.arg(flag);
+        }
     }
     cmd.current_dir(&engine)
         .stdout(Stdio::piped())
