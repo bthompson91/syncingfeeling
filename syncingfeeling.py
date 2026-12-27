@@ -382,7 +382,7 @@ def audio_features(clip):
     cache = _cache_file(clip, "feat")
     if cache and cache.exists():
         try:
-            clip._feat = np.load(cache)["feat"]
+            clip._feat = np.nan_to_num(np.load(cache)["feat"])
             clip._rms = float(np.load(cache)["rms"])
             return clip._feat
         except Exception:
@@ -422,7 +422,7 @@ def audio_features(clip):
     delta[:, 3:] = feat[:, 3:] - feat[:, :-3]
     delta = np.clip(delta, -2.0, 2.0)
     mu, sd = delta.mean(axis=1, keepdims=True), delta.std(axis=1, keepdims=True) + 1e-6
-    clip._feat = ((delta - mu) / sd).astype(np.float32)
+    clip._feat = np.nan_to_num((delta - mu) / sd).astype(np.float32)
     if cache:
         try:
             np.savez_compressed(cache, feat=clip._feat, rms=clip._rms)
@@ -466,6 +466,8 @@ def _peaks(R, k0, la, lb, min_overlap, top=8):
             den = y0 - 2 * y1 + y2
             if den != 0:
                 frac = float(np.clip(0.5 * (y0 - y2) / den, -1, 1))
+            if not math.isfinite(frac):
+                frac = 0.0
         out.append({"lag_s": (k[i] + frac) / FEAT_FPS,
                     "audio": float(score[i]),
                     "overlap_s": float(overlap[i]) / FEAT_FPS})
@@ -544,6 +546,8 @@ def face_series(clip, fps=2.0):
 
 def _series_score(a, b, lag_s, fps):
     """Correlation of two (rows, samples) series at a given lag, 0..~1."""
+    if not math.isfinite(lag_s):
+        return 0.0
     k = int(round(lag_s * fps))
     la, lb = a.shape[1], b.shape[1]
     s0, s1 = max(0, k), min(la, k + lb)
@@ -1009,6 +1013,8 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
             done += 1
             if done % 10 == 0:
                 progress(f"PROGRESS {done}/{len(uniq)}")
+            cands = [c for c in cands if math.isfinite(c["audio"])
+                     and math.isfinite(c["lag_s"])]
             if not cands or cands[0]["audio"] < threshold:
                 continue
             best = cands[0]
@@ -1622,7 +1628,7 @@ def assign_rows(clips):
 
 def _rational_time(seconds, fps):
     from fractions import Fraction
-    frames = int(round(seconds * fps))
+    frames = int(round((seconds if math.isfinite(seconds) else 0) * fps))
     f = Fraction(frames, 1) / Fraction(fps).limit_denominator(1001)
     return f"{f.numerator}/{f.denominator}s" if f.denominator != 1 else f"{f.numerator}s"
 
@@ -1859,7 +1865,7 @@ def export_xml(clips, out_path, fps=None, name="SyncingFeeling", correct_drift=F
         vids = [c.fps for c in clips if c.has_video and c.fps]
         fps = sorted(vids)[len(vids) // 2] if vids else 25.0
     fps, tb, ntsc = _rate(fps)
-    F = lambda s: int(round(s * fps))           # seconds -> frames
+    F = lambda s: int(round((s if math.isfinite(s) else 0) * fps))           # seconds -> frames
     groups = []
     for c in clips:
         if c.row not in groups:
@@ -2261,7 +2267,7 @@ def export_aaf(clips, out_path, fps=None, name="SyncingFeeling", progress=log):
         fps = sorted(vids)[len(vids) // 2] if vids else 25.0
     fps, tb, ntsc = _rate(fps)
     edit_rate = f"{int(round(fps * 1000))}/1000" if ntsc else f"{tb}/1"
-    F = lambda s: int(round(s * fps))
+    F = lambda s: int(round((s if math.isfinite(s) else 0) * fps))
     rows = []
     for c in clips:
         if c.row not in rows:
