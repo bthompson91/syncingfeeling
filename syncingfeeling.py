@@ -960,23 +960,39 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
     edges = {}   # (i,j) -> candidate dict for j relative to i
     pairs = [(i, j) for i in range(n) for j in range(n) if i != j]
     if n > 12:
-        # prune: only pairs whose file times could overlap within 2 h,
-        # plus same-group neighbours. Wrong-clock clips still get neighbours.
-        keep = []
-        for i, j in pairs:
-            a, b = clips[i], clips[j]
-            near = abs((b.created - a.created)) < a.duration + b.duration + 7200
-            if near or a.group == b.group:
-                keep.append((i, j))
-        pairs = keep
-        progress(f"{n} clips: pruned to {len(pairs)} plausible pairs by file time")
-    done, seen = 0, set()
+        # anchor graph, not all-pairs: each clip correlates against the
+        # longest clip of every other group (anchors), the reference, and
+        # its same-group neighbours. 94 clips -> ~600 pairs, not 3646.
+        anchors = {}
+        for i, c in enumerate(clips):
+            if c.group not in anchors or c.duration > clips[anchors[c.group]].duration:
+                anchors[c.group] = i
+        keep = set()
+        for i, c in enumerate(clips):
+            for g, ai in anchors.items():
+                if ai != i:
+                    keep.add((ai, i))
+            keep.add((ref, i)) if i != ref else None
+        by_group = {}
+        for i, c in enumerate(clips):
+            by_group.setdefault(c.group, []).append(i)
+        for idxs in by_group.values():
+            idxs.sort(key=lambda i: clips[i].created or 0)
+            for a, b in zip(idxs, idxs[1:]):
+                keep.add((a, b))
+        pairs = sorted(keep)
+        progress(f"{n} clips: anchor graph, {len(pairs)} pairs "
+                 f"({len(anchors)} anchors)")
+    uniq, seen = [], set()
     for i, j in pairs:
-        if (j, i) in seen:
+        if (j, i) in seen or i == j:
             continue
         seen.add((i, j))
-        if frozenset((clips[i].name, clips[j].name)) in forb:
-            continue
+        if frozenset((clips[i].name, clips[j].name)) not in forb:
+            uniq.append((i, j))
+
+    def _pair(ij):
+        i, j = ij
         ts = {**track_settings.get(clips[i].group, {}),
               **track_settings.get(clips[j].group, {})}
         cands = pair_candidates(clips[i], clips[j], faces=faces,
@@ -985,15 +1001,20 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
         cands = [c for c in cands
                  if not any(abs((clips[i].offset + c["lag_s"]) - bad) < 1.0
                             for bad in forb_shifts.get(clips[j].name, []))]
-        done += 1
-        if done % 5 == 0:
-            progress(f"PROGRESS {done}/{max(1, len(pairs) // 2)}")
-        if not cands or cands[0]["audio"] < threshold:
-            continue
-        best = cands[0]
-        best["margin"] = best["total"] - (cands[1]["total"] if len(cands) > 1 else 0)
-        edges[(i, j)] = best
-        edges[(j, i)] = {**best, "lag_s": -best["lag_s"]}
+        return i, j, cands
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for i, j, cands in pool.map(_pair, uniq):
+            done += 1
+            if done % 10 == 0:
+                progress(f"PROGRESS {done}/{len(uniq)}")
+            if not cands or cands[0]["audio"] < threshold:
+                continue
+            best = cands[0]
+            best["margin"] = best["total"] - (cands[1]["total"] if len(cands) > 1 else 0)
+            edges[(i, j)] = best
+            edges[(j, i)] = {**best, "lag_s": -best["lag_s"]}
 
     # maximum-confidence spanning tree from the reference (Prim)
     placed = {ref}
