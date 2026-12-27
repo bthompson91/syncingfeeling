@@ -21,7 +21,12 @@ reported. Output is FCP7 XML (xmeml v5), which Resolve and Premiere import
 as a timeline with one track per camera/recorder group, plus JSON + CSV
 reports. Low-confidence clips get timeline markers instead of failing quietly.
 """
-import argparse, csv, hashlib, json, math, os, re, subprocess, sys, time
+import argparse, csv, hashlib, json, math, os, re, shutil, subprocess, sys, time
+
+# bundled ffmpeg/ffprobe in ./bin win over a missing system install
+_bin = Path(__file__).resolve().parent / "bin"
+if (_bin / "ffprobe").exists() or (_bin / "ffprobe.exe").exists():
+    os.environ["PATH"] = str(_bin) + os.pathsep + os.environ.get("PATH", "")
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
