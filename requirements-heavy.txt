@@ -4,7 +4,6 @@ torch
 torchaudio
 demucs
 pyannote.audio
-whisperx
 mediapipe
 open-clip-torch
 DeepFilterNet

@@ -22,7 +22,7 @@ if [ ! -f .venv/.heavy-done ]; then
   echo "Installing heavy models (PyTorch, Demucs, pyannote, WhisperX,"
   echo "MediaPipe, CLIP, DeepFilterNet, SyncNet) - several GB, go make tea..."
   # one by one: a single incompatible package must not kill the rest
-  for pkg in torch torchaudio demucs pyannote.audio whisperx mediapipe \
+  for pkg in torch torchaudio demucs pyannote.audio mediapipe \
              open-clip-torch DeepFilterNet syncnet-python Pillow; do
     .venv/bin/pip install --quiet "$pkg" || echo "  $pkg failed - that method stays off"
   done
