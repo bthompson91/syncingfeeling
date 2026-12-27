@@ -202,7 +202,7 @@ async function pick(id){const multi=id==='folder';
 $('choose').onclick=()=>pick('folder');
 $('chooseout').onclick=()=>pick('out');
 $('run').onclick=async()=>{
- const folders=$('folder').value.split(/[\n;]+/).map(s=>s.trim()).filter(Boolean);
+ const folders=$('folder').value.split(/[\\n;]+/).map(s=>s.trim()).filter(Boolean);
  if(!folders.length){alert('Pick a folder first');return;}
  const folder=folders.length===1?folders[0]:folders;
  $('run').disabled=true;$('result').style.display='none';
@@ -282,7 +282,7 @@ function show(d){
  $('result').innerHTML=h+'</table>';$('result').style.display='block';
  if(d.stages&&d.stages.length>1)
   $('stages').innerHTML='Stage: '+d.stages.map((s,i)=>
-   '<button class=ghost onclick="act(\'stage\','+i+')">'+esc(s.name)+
+   '<button class=ghost onclick="act(\\'stage\\','+i+')">'+esc(s.name)+
    ' ('+s.placed+')</button>').join(' ');
  if(window.Notification&&Notification.permission==='granted')
   new Notification('SyncingFeeling done',{body:d.clips.length+' clips synced'});}
