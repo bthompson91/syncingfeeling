@@ -45,11 +45,11 @@ one synced timeline, each folder becoming a camera row.</div>
 <div class=card>
  <div style="display:flex;gap:10px">
   <textarea id=folder rows=3 style="flex:1" placeholder="One folder per line - e.g. CamA folder, CamB folder, Recorder folder (or Choose folder to add)"></textarea>
-  <button class=ghost id=choose>Add folder</button>
+  <button type=button class=ghost id=choose onclick="pick('folder')">Add folder</button>
  </div>
  <div style="display:flex;gap:10px;margin-top:10px">
   <input type=text id=out placeholder="Output folder (optional - blank puts SyncingFeeling-output inside the shoot folder)">
-  <button class=ghost id=chooseout>Choose output</button>
+  <button type=button class=ghost id=chooseout onclick="pick('out')">Choose output</button>
  </div>
  <p>
   <label>Timeline fps <select id=fps>
@@ -492,6 +492,7 @@ class Handler(BaseHTTPRequestHandler):
             body = PAGE.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
