@@ -788,7 +788,11 @@ def pair_candidates(a, b, faces=False, accuracy=3, order="auto"):
                 c["time_bonus"] += 0.12 * math.exp(
                     -0.5 * ((c["lag_s"] - pred_tc) / 120.0) ** 2)
         c["face_bonus"] = 0.0
-        c["total"] = c["audio"] + c["time_bonus"] + c["overlap_bonus"]
+        # HARD priority: audio first. Timestamps/overlap only break
+        # near-ties (bonus capped at 0.02 of audio score), never
+        # override a clearly better audio match.
+        bonus = c["time_bonus"] + c["overlap_bonus"]
+        c["total"] = c["audio"] + 0.02 * math.tanh(bonus / 0.02)
     cands.sort(key=lambda c: -c["total"])
     # face assist only when audio leaves it genuinely ambiguous
     if faces and len(cands) > 1 and cands[0]["total"] - cands[1]["total"] < 0.04:
@@ -796,7 +800,8 @@ def pair_candidates(a, b, faces=False, accuracy=3, order="auto"):
         if sa is not None and sb is not None:
             for c in cands:
                 c["face_bonus"] = 0.10 * max(0.0, _series_score(sa, sb, c["lag_s"], 2.0))
-                c["total"] += c["face_bonus"]
+                c["total"] = c["audio"] + 0.02 * math.tanh(
+                    (c["time_bonus"] + c["overlap_bonus"] + c["face_bonus"]) / 0.02)
             cands.sort(key=lambda c: -c["total"])
     return cands
 
