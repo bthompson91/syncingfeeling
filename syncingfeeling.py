@@ -4487,7 +4487,7 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
         forbidden_pairs=(), forbidden_shifts=None, cache=True,
         methods=(), export_edl_file=False, reference_file=None,
         markers=None, ignore_hours=False, audio_offset_frames=0,
-        preset="camera", smartswitch=False, export_otio_file=False,
+        preset="sound", smartswitch=False, export_otio_file=False,
         export_ale_file=False, qc=False, silence_cut_list=False,
         contact=False, clock_offsets=()):
     if fps is not None and (not math.isfinite(fps) or fps <= 0 or fps > 240):
@@ -4769,7 +4769,7 @@ def main(argv=None):
     ap.add_argument("--audio-offset-frames", type=int, default=0,
                     help="shift audio-only clips by N frames (-100..100)")
     ap.add_argument("--preset", choices=["camera", "sound", "speech", "music", "mixed"],
-                    default="camera", help="camera = one folder one clock, anchor by sound; sound = per-clip audio")
+                    default="sound", help="sound = per-clip audio; camera = one folder one clock, anchor by sound")
     ap.add_argument("--otio", action="store_true", help="export OpenTimelineIO")
     ap.add_argument("--ale", action="store_true", help="export Avid ALE")
     ap.add_argument("--qc", action="store_true", help="QC + colour/loudness report")

@@ -98,7 +98,7 @@ one synced timeline, each folder becoming a camera row.</div>
   <label>Wave source <select id=wavesource><option>all</option><option>mix</option>
    <option>auto</option><option>first-stream</option>
    <option>first-channel</option><option>channel:1</option></select></label>
-  <label>Preset <select id=preset><option selected>camera</option><option>sound</option><option>mixed</option><option>speech</option>
+  <label>Preset <select id=preset><option selected>sound</option><option>camera</option><option>mixed</option><option>speech</option>
    <option>music</option></select></label>
   <label><input type=checkbox id=ignorehours> Ignore TC hours</label>
   <label><input type=checkbox id=smartswitch> SmartSwitch cuts</label>
