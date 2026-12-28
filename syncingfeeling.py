@@ -1433,6 +1433,36 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
                 else:
                     clips[c].offset = tree_offsets[c]
 
+    # sequence repair: one camera records clips in filename order, so
+    # offsets must increase with filename. Short low-confidence clips
+    # false-peak all over the timeline; re-place those from the camera
+    # clock learned off its confident clips.
+    by_group = {}
+    for i in placed:
+        by_group.setdefault(clips[i].group, []).append(i)
+    for group, idxs in by_group.items():
+        if len(idxs) < 4:
+            continue
+        idxs.sort(key=lambda i: _natural_key(clips[i].name))
+        anchors = [i for i in idxs if clips[i].confidence >= 0.4]
+        if len(anchors) < 2:
+            continue
+        deltas = [clips[i].offset - clips[i].created for i in anchors
+                  if clips[i].created]
+        for pos, i in enumerate(idxs):
+            c = clips[i]
+            prev = next((clips[j] for j in reversed(idxs[:pos])
+                         if clips[j].confidence >= 0.4), None)
+            nxt = next((clips[j] for j in idxs[pos + 1:]
+                        if clips[j].confidence >= 0.4), None)
+            out_of_seq = ((prev and c.offset < prev.offset - 1.0)
+                          or (nxt and c.offset > nxt.offset + 1.0))
+            if out_of_seq and c.confidence < 0.4 and deltas and c.created:
+                c.offset = c.created + float(np.median(deltas))
+                c.method, c.confidence = "sequence-clock", 0.45
+                c.notes.append("audio peak broke filename sequence - "
+                               "re-placed by camera clock, verify")
+
     # cycle check: any strong edge disagreeing with placed offsets
     for (i, j), e in edges.items():
         if i in placed and j in placed and e["audio"] > 0.5:
