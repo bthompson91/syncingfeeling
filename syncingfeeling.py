@@ -2039,7 +2039,7 @@ def export_fcpxml_multicam(clips, out_path, fps=None, name="SyncingFeeling Multi
     video_rows = [r for r in rows if any(c.has_video for c in clips if c.row == r)]
     audio_rows = [r for r in rows if r not in video_rows]
 
-    root = ET.Element("fcpxml", {"version": "1.10"})
+    root = ET.Element("fcpxml", {"version": "1.9"})
     resources = _sub(root, "resources")
     from fractions import Fraction
     fd = Fraction(1, 1) / _fps_fraction(fps)
@@ -2062,7 +2062,7 @@ def export_fcpxml_multicam(clips, out_path, fps=None, name="SyncingFeeling Multi
                 fid = next(k for k, v in fmt_ids.items()
                            if v == (c.width, c.height))
         asset = _sub(resources, "asset", id=aid, name=c.name,
-             src=Path(c.path).resolve().as_uri(), start="0s",
+             start=T(c.tc_seconds if c.tc_seconds >= 0 else 0),
              duration=T(c.duration), hasVideo="1" if c.has_video else "0",
              hasAudio="1" if c.has_audio else "0", format=fid,
              audioSources="1" if c.has_audio else "0",
@@ -2084,7 +2084,7 @@ def export_fcpxml_multicam(clips, out_path, fps=None, name="SyncingFeeling Multi
                 _sub(angle, "gap", name="Gap", offset=T(cursor),
                      duration=T(c.offset - cursor))
             _sub(angle, "asset-clip", name=c.name, ref=asset_ids[c.path],
-                 offset=T(c.offset), start=T(c.trim_in),
+                 offset=T(c.offset), start=T((c.tc_seconds if c.tc_seconds >= 0 else 0) + c.trim_in),
                  duration=T(visible_dur(c)),
                  enabled="0" if c.disabled else "1",
                  srcEnable="all" if not audio_rows else "video")
@@ -2150,7 +2150,7 @@ def export_fcpxml_multicam(clips, out_path, fps=None, name="SyncingFeeling Multi
         for c in sorted([c for c in clips if c.row == row],
                         key=lambda c: c.offset):
             _sub(mc, "asset-clip", name=c.name, ref=asset_ids[c.path],
-                 lane=str(-lane), offset=T(c.offset), start=T(c.trim_in),
+                 lane=str(-lane), offset=T(c.offset), start=T((c.tc_seconds if c.tc_seconds >= 0 else 0) + c.trim_in),
                  duration=T(visible_dur(c)), srcEnable="audio",
                  enabled="0" if c.disabled else "1",
                  role="dialogue")
