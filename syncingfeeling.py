@@ -1214,6 +1214,90 @@ def _refine_near(a, b, approx_lag, window=2.0):
 
 
 # ---------------------------------------------------------------- align
+def align_camera(clips, progress=log, threshold=0.08):
+    """Camera-folder mode: one folder = one camera = one clock.
+    Files from a camera can never overlap, so place the whole camera
+    by file time, sync ONE anchor clip to the reference by sound,
+    shift the whole camera by that delta, then verify every other
+    clip's sound at its predicted position."""
+    for c in clips:
+        if not c.locked:
+            c.offset, c.confidence, c.margin, c.drift_ppm = 0.0, 0.0, 0.0, 0.0
+            c.method, c.label, c.notes = "unplaced", "", []
+    ref = max(clips, key=lambda c: (c.duration, not c.has_video))
+    ref.method, ref.confidence, ref.offset = "reference", 1.0, 0.0
+    progress(f"Reference: {ref.name} ({ref.duration:.0f}s)")
+    groups = {}
+    for c in clips:
+        groups.setdefault(c.group, []).append(c)
+    deltas = []
+    for group, members in groups.items():
+        members.sort(key=lambda c: (c.created, _natural_key(c.name)))
+        if ref in members:
+            for c in members:
+                c.offset = c.created - ref.created
+                c.method = "reference" if c is ref else "camera-clock"
+                c.confidence = 1.0 if c is ref else 0.9
+            continue
+        # anchor: longest clip with audio, best sound match to reference
+        anchor, best = None, None
+        for c in sorted((m for m in members if m.has_audio),
+                        key=lambda m: -m.duration)[:4]:
+            cands = pair_candidates(ref, c, order="ignore")
+            if cands and (best is None or cands[0]["audio"] > best["audio"]):
+                anchor, best = c, cands[0]
+        if anchor is None or best["audio"] < threshold:
+            progress(f"{group}: no sound anchor, file time only")
+            # file time vs reference if that clock looks sane, else
+            # the median camera delta
+            sane = abs(members[0].created - ref.created) < 7 * 86400
+            base = (-ref.created if sane else
+                    float(np.median(deltas)) if deltas else -ref.created)
+            for c in members:
+                c.offset = c.created + base
+                c.method, c.confidence = "filetime", 0.25
+                c.notes.append("no sound anchor for this camera - check")
+            continue
+        # place relative to the anchor itself: immune to clock epoch
+        delta = best["lag_s"] - anchor.created
+        deltas.append(delta)
+        progress(f"{group}: anchor {anchor.name} "
+                 f"score {best['audio']:.2f}, clock delta {delta:+.1f}s")
+        for c in members:
+            c.offset = c.created + delta
+            c.method = "audio" if c is anchor else "camera-clock"
+            c.confidence = best["audio"] if c is anchor else 0.85
+        # verify: every other clip's sound at its predicted position
+        fr = audio_features(ref)
+        for c in members:
+            if c is anchor or not c.has_audio:
+                continue
+            fc = audio_features(c)
+            if fc.shape[1] == 0:
+                continue
+            k = int(round(c.offset * FEAT_FPS))
+            lo, hi = max(0, k), min(fr.shape[1], k + fc.shape[1])
+            if hi - lo < 300:
+                continue
+            score = _score_at(fr, fc, k, lo, hi)
+            c.notes.append(f"sound check at predicted position: {score:.2f}")
+            if score < 0.15:
+                c.confidence = min(c.confidence, 0.4)
+                c.notes.append("sound check weak - verify this clip")
+    assign_rows(clips)
+    return clips
+
+
+def _score_at(fa, fb, k, lo, hi):
+    a = fa[:, lo:hi]
+    b = fb[:, lo - k:hi - k]
+    if a.shape[1] == 0 or b.shape[1] == 0:
+        return 0.0
+    return float(np.mean(np.sum(a * b, axis=0) /
+                         (np.linalg.norm(a, axis=0) *
+                          np.linalg.norm(b, axis=0) + 1e-9)))
+
+
 def align(clips, faces=True, drift=True, transcript=False, progress=log, markers=None, ignore_hours=False,
           threshold=0.08, accuracy=3, order="auto", last_try=False,
           track_settings=None, forbidden_pairs=(), forbidden_shifts=None,
@@ -4403,7 +4487,7 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
         forbidden_pairs=(), forbidden_shifts=None, cache=True,
         methods=(), export_edl_file=False, reference_file=None,
         markers=None, ignore_hours=False, audio_offset_frames=0,
-        preset="sound", smartswitch=False, export_otio_file=False,
+        preset="camera", smartswitch=False, export_otio_file=False,
         export_ale_file=False, qc=False, silence_cut_list=False,
         contact=False, clock_offsets=()):
     if fps is not None and (not math.isfinite(fps) or fps <= 0 or fps > 240):
@@ -4474,13 +4558,17 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
             progress(f"Reference file: {ref_clip.name}")
     if join_spanned_clips:
         clips = join_spanned(clips, out_dir, progress)
-    align(clips, faces=faces, drift=drift, transcript=transcript,
-          progress=progress, threshold=threshold, accuracy=accuracy,
-          order=order, last_try=last_try, track_settings=track_settings,
-          forbidden_pairs=forbidden_pairs,
-          forbidden_shifts=forbidden_shifts, stages_out=stages_out,
-          methods=methods, markers=markers, ignore_hours=ignore_hours,
-          pair_faces=(preset != "sound"))
+    cam_groups = {c.group for c in clips}
+    if preset == "camera" and len(cam_groups) > 1:
+        align_camera(clips, progress=progress, threshold=threshold)
+    else:
+        align(clips, faces=faces, drift=drift, transcript=transcript,
+              progress=progress, threshold=threshold, accuracy=accuracy,
+              order=order, last_try=last_try, track_settings=track_settings,
+              forbidden_pairs=forbidden_pairs,
+              forbidden_shifts=forbidden_shifts, stages_out=stages_out,
+              methods=methods, markers=markers, ignore_hours=ignore_hours,
+              pair_faces=(preset != "sound"))
     if audio_offset_frames:
         off_fps = fps
         if not off_fps:
@@ -4680,8 +4768,8 @@ def main(argv=None):
                     help="timecode sync ignoring the hour (Premiere-style)")
     ap.add_argument("--audio-offset-frames", type=int, default=0,
                     help="shift audio-only clips by N frames (-100..100)")
-    ap.add_argument("--preset", choices=["sound", "speech", "music", "mixed"],
-                    default="sound", help="sound = audio only, clocks/content only for silent clips")
+    ap.add_argument("--preset", choices=["camera", "sound", "speech", "music", "mixed"],
+                    default="camera", help="camera = one folder one clock, anchor by sound; sound = per-clip audio")
     ap.add_argument("--otio", action="store_true", help="export OpenTimelineIO")
     ap.add_argument("--ale", action="store_true", help="export Avid ALE")
     ap.add_argument("--qc", action="store_true", help="QC + colour/loudness report")
