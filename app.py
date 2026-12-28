@@ -21,7 +21,7 @@ ALLOWED_OPTS = {
     "replaced_compounds", "storyline", "bake", "drift_render",
     "export_aaf_file", "prefer_proxies", "metadata", "trim_heads_tails",
     "delete_short", "name_prefix", "export_edl_file", "methods",
-    "locked_tracks", "track_settings"}
+    "locked_tracks", "track_settings", "clock_offsets"}
 OBJECTS = {"clips": [], "out": None, "fps": None, "correct_drift": False,
            "undo": [], "redo": [], "forbidden_pairs": [], "forbidden_shifts": {},
            "folder": None, "opts": {}}
@@ -87,6 +87,7 @@ one synced timeline, each folder becoming a camera row.</div>
  </p>
  <details><summary style="cursor:pointer;color:#e8c476">Advanced (PluralEyes/Syncaila parity)</summary>
  <p>
+  <label>Camera clock offsets <input id=clockoffsets placeholder="Cam2=+1h, Cam3=-30m" style=width:220px title="How far ahead that camera clock reads. Cam2=+1h if Cam2 is still on DST."></label>
   <label>Match threshold <input type=number id=threshold value=0.08 step=0.01 min=0 max=1 style=width:70px></label>
   <label>Search accuracy <select id=accuracy><option>1</option><option>2</option>
    <option selected>3</option><option>4</option><option>5</option></select></label>
@@ -231,7 +232,7 @@ $('run').onclick=async()=>{
    transcript:$('transcript').checked,tmodel:$('tmodel').value,
    cdrift:$('cdrift').checked,transcode:$('transcode').checked,
    fixfps:$('fixfps').checked,
-   opts:{threshold:Number.isFinite(thr)?Math.min(1,Math.max(0,thr)):0.08,accuracy:parseInt($('accuracy').value),
+   opts:{clock_offsets:$('clockoffsets').value.split(',').map(x=>x.trim()).filter(Boolean),threshold:Number.isFinite(thr)?Math.min(1,Math.max(0,thr)):0.08,accuracy:parseInt($('accuracy').value),
     order:$('order').value,time_source:$('timesource').value,
     wave_source:$('wavesource').value,unsynced_mode:$('unsynced').value,
     preset:$('preset').value,ignore_hours:$('ignorehours').checked,

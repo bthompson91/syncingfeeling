@@ -150,6 +150,7 @@ async fn run_sync(
     drift: bool,
     transcript: bool,
     extra: Vec<String>,
+    clock_offsets: String,
 ) -> Result<RunResult, String> {
     if folders.is_empty() {
         return Err("Add at least one shoot folder.".into());
@@ -192,6 +193,12 @@ async fn run_sync(
         "--smartswitch", "--silence-cuts", "--contact-sheet",
         "--metadata", "--storyline",
     ];
+    for spec in clock_offsets.split(',') {
+        let spec = spec.trim();
+        if spec.contains('=') {
+            cmd.arg("--clock-offset").arg(spec);
+        }
+    }
     for flag in &extra {
         if ALLOWED.contains(&flag.as_str()) {
             cmd.arg(flag);

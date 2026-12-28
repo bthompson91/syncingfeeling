@@ -77,6 +77,10 @@
     <label><input type="checkbox" id="drift" checked> Measure drift</label>
     <label><input type="checkbox" id="transcript"> Transcript assist</label>
   </div>
+  <div class="row" style="margin-top:10px"><label>Camera clock offsets
+    <input id="clockoffsets" placeholder="Cam2=+1h, Cam3=-30m" style="width:260px"
+     title="How far ahead that camera clock reads. Cam2=+1h if Cam2 is still on DST."></label>
+    <span class="hint">e.g. Cam2=+1h if that camera is still on DST</span></div>
   <details style="margin-top:12px"><summary style="cursor:pointer;color:#e8c476">Advanced</summary>
   <div class="row" style="margin-top:10px;flex-wrap:wrap;gap:8px 18px">
     <label><input type="checkbox" class="adv" value="--transcode-silly"> Rewrap/transcode silly formats (rewrap preferred)</label>
@@ -206,6 +210,7 @@ el("run").onclick = function () {
     faces: el("faces").checked,
     drift: el("drift").checked,
     transcript: el("transcript").checked,
+    clockOffsets: el("clockoffsets").value,
     extra: Array.from(document.querySelectorAll(".adv:checked")).map(function (c) { return c.value; })
   }).then(function (r) {
     el("run").disabled = false;

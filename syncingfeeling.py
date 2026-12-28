@@ -308,6 +308,45 @@ def probe(path):
     return c if c.duration > 0.2 else None
 
 
+def parse_clock_offset(spec):
+    """'Cam2=+1h' / 'Cam2=-3600' / 'Cam2=30m' -> (group, seconds)."""
+    if "=" not in str(spec):
+        return None
+    group, val = str(spec).rsplit("=", 1)
+    val = val.strip().lower()
+    mult = 1.0
+    if val.endswith("h"):
+        mult, val = 3600.0, val[:-1]
+    elif val.endswith("m"):
+        mult, val = 60.0, val[:-1]
+    elif val.endswith("s"):
+        val = val[:-1]
+    try:
+        return group.strip(), float(val) * mult
+    except ValueError:
+        return None
+
+
+def apply_clock_offsets(clips, specs, progress=None):
+    """Shift a camera group's clock, e.g. one camera still on DST: Cam2=+1h
+    means its timestamps read 1h ahead, so subtract 1h. Sign: value is how
+    far ahead the camera clock is."""
+    for spec in specs or ():
+        parsed = parse_clock_offset(spec) if isinstance(spec, str) else spec
+        if not parsed:
+            continue
+        group, ahead = parsed
+        hit = [c for c in clips
+               if c.group == group or c.group.endswith("/" + group)
+               or group.lower() in c.group.lower()]
+        for c in hit:
+            c.created -= ahead
+            c.order_key = c.created
+            c.notes.append(f"clock offset {ahead:+.0f}s applied to {group}")
+        if progress:
+            progress(f"Clock offset {group}: {ahead:+.0f}s on {len(hit)} clips")
+
+
 def apply_time_source(clips, mode="auto"):
     """REC START/STOP semantics, timecode-primary, iXML. Mutates created."""
     if mode in ("auto", "start"):
@@ -4322,7 +4361,7 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
         markers=None, ignore_hours=False, audio_offset_frames=0,
         preset="mixed", smartswitch=False, export_otio_file=False,
         export_ale_file=False, qc=False, silence_cut_list=False,
-        contact=False):
+        contact=False, clock_offsets=()):
     if fps is not None and (not math.isfinite(fps) or fps <= 0 or fps > 240):
         raise ValueError(f"Invalid fps: {fps}")
     if preset == "speech":
@@ -4366,6 +4405,7 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
     clips = [c for c in clips if out_dir not in Path(c.path).parents]
     if len(clips) < 2:
         raise ValueError(f"Found {len(clips)} media file(s) in {folder} - need at least 2.")
+    apply_clock_offsets(clips, clock_offsets, progress)
     progress(f"Found {len(clips)} clips in "
              f"{len({c.group for c in clips})} group(s): "
              + ", ".join(sorted({c.group for c in clips})))
@@ -4545,6 +4585,9 @@ def main(argv=None):
     ap.add_argument("--no-drift", action="store_true")
     ap.add_argument("--group", choices=["auto", "folder", "camera", "each"], default="auto")
     ap.add_argument("--threshold", type=float, default=0.08, help="match threshold")
+    ap.add_argument("--clock-offset", action="append", default=[],
+                    help="camera clock correction, repeatable: Cam2=+1h means "
+                         "that camera's clock reads 1h ahead (e.g. still on DST)")
     ap.add_argument("--accuracy", type=int, choices=[1,2,3,4,5], default=3)
     ap.add_argument("--order", choices=["auto","alternate","as-is","date","filename","ignore"], default="auto")
     ap.add_argument("--last-try", action="store_true")
@@ -4611,6 +4654,7 @@ def main(argv=None):
               threshold=a.threshold, accuracy=a.accuracy, order=a.order,
               last_try=a.last_try, track_settings=track_settings,
               time_source=a.time_source, omit_exts=a.omit_ext,
+              clock_offsets=a.clock_offset,
               prefer_proxies=a.prefer_proxies,
               join_spanned_clips=a.join_spanned, takes=a.takes,
               remove_common_gaps=a.remove_common_gaps,
