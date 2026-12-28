@@ -4558,8 +4558,14 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
             progress(f"Reference file: {ref_clip.name}")
     if join_spanned_clips:
         clips = join_spanned(clips, out_dir, progress)
-    cam_groups = {c.group for c in clips}
-    if preset == "camera" and len(cam_groups) > 1:
+    if preset == "filetime":
+        ref = max(clips, key=lambda c: (c.duration, not c.has_video))
+        for c in clips:
+            c.offset = c.created - ref.created
+            c.method = "reference" if c is ref else "filetime"
+            c.confidence = 1.0 if c is ref else 0.5
+        assign_rows(clips)
+    elif preset == "camera" and len({c.group for c in clips}) > 1:
         align_camera(clips, progress=progress, threshold=threshold)
     else:
         align(clips, faces=faces, drift=drift, transcript=transcript,
@@ -4768,7 +4774,7 @@ def main(argv=None):
                     help="timecode sync ignoring the hour (Premiere-style)")
     ap.add_argument("--audio-offset-frames", type=int, default=0,
                     help="shift audio-only clips by N frames (-100..100)")
-    ap.add_argument("--preset", choices=["camera", "sound", "speech", "music", "mixed"],
+    ap.add_argument("--preset", choices=["filetime", "camera", "sound", "speech", "music", "mixed"],
                     default="sound", help="sound = per-clip audio; camera = one folder one clock, anchor by sound")
     ap.add_argument("--otio", action="store_true", help="export OpenTimelineIO")
     ap.add_argument("--ale", action="store_true", help="export Avid ALE")
