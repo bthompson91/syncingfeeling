@@ -1250,9 +1250,9 @@ def align_camera(clips, progress=log, threshold=0.08):
             progress(f"{group}: no sound anchor, file time only")
             # file time vs reference if that clock looks sane, else
             # the median camera delta
-            sane = abs(members[0].created - ref.created) < 7 * 86400
-            base = (-ref.created if sane else
-                    float(np.median(deltas)) if deltas else -ref.created)
+            # delta that puts this camera nearest timeline zero
+            base = (min(deltas, key=lambda d: abs(d + members[0].created))
+                    if deltas else -ref.created)
             for c in members:
                 c.offset = c.created + base
                 c.method, c.confidence = "filetime", 0.25
