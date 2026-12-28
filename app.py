@@ -277,9 +277,8 @@ async function poll(){
  if(d.clips)show(d);
  }catch(e){$('run').disabled=false;
   $('log').textContent+='\nLost contact with SyncingFeeling: '+e.message;}}
-fetch('/status').then(r=>r.json()).then(d=>{
- if(d.clips){$('logcard').style.display='block';
-  $('log').textContent=d.log.join('\n');show(d);}}).catch(()=>{});
+// fresh page = fresh results; past runs do not restore on refresh
+fetch('/clear',{method:'POST'}).catch(()=>{});
 function esc(s){return s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 let CLIPS=[];
 function show(d){
@@ -809,6 +808,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._local_ok():
             return self.send_error(403)
         path = urlparse(self.path).path
+        if path == "/clear":
+            with LOCK:
+                if not STATE["running"]:
+                    STATE.update({"log": [], "clips": None, "xml": None,
+                                  "mc": None, "aaf": None, "error": None,
+                                  "stages": []})
+                    OBJECTS.update({"clips": [], "out": None})
+            return self.send_json({"ok": True})
         if path not in ("/action", "/nudge", "/run"):
             return self.send_json({"error": "Unknown endpoint"}, 404)
         try:
