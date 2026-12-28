@@ -464,11 +464,14 @@ def scan_many(folders, group_mode="auto", omit_exts=(),
         found = scan(root, group_mode, omit_exts=omit_exts,
                      prefer_proxies=prefer_proxies, time_source=time_source)
         groups = {c.group for c in found}
+        flat = all(Path(c.path).parent == root for c in found)
         for c in found:
             if c.path in seen:
                 continue
             seen.add(c.path)
-            if len(groups) == 1:
+            if len(groups) == 1 or flat:
+                # a flat folder you pointed at is one camera, even if
+                # a transcoded .mov has a different signature
                 c.group = root.name
             elif not c.group.startswith(root.name + "/"):
                 c.group = f"{root.name}/{c.group}"
