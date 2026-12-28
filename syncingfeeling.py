@@ -380,8 +380,10 @@ def scan(root, group_mode="auto", omit_exts=(), prefer_proxies=False,
          time_source="auto"):
     root = Path(root).expanduser()
     omit = {e.lower() if e.startswith(".") else "." + e.lower() for e in omit_exts}
-    skip_dirs = {"selects", "others", "rejects", "proxies", "proxy",
-                 ".videoselects", "syncingfeeling-output", "transcoded",
+    # SELECTS/OTHERS are real footage (Video Selects sort), keep them.
+    # Proxies and hidden/tool folders are duplicates, skip those.
+    skip_dirs = {"proxies", "proxy", ".videoselects",
+                 "syncingfeeling-output", "transcoded",
                  "baked", "joined", "drift-corrected"}
     files = [p for p in sorted(root.rglob("*"))
              if p.is_file() and p.suffix.lower() in MEDIA_EXTS - omit
@@ -406,6 +408,10 @@ def scan(root, group_mode="auto", omit_exts=(), prefer_proxies=False,
             parts = Path(c.path).parent.relative_to(root).parts
             if "BDMV" in parts:      # AVCHD card structure
                 parts = parts[:parts.index("BDMV")]
+            # Video Selects sort: SELECTS/OTHERS/REJECTS belong to the
+            # camera folder above them, one group/row per camera.
+            if parts and parts[-1].lower() in ("selects", "others", "rejects"):
+                parts = parts[:-1]
             c.group = "/".join(parts) if parts else ("Recorder" if not c.has_video else root.name)
     elif group_mode == "each":
         for c in clips:
