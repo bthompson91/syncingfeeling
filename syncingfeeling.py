@@ -1528,11 +1528,11 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
     for i in placed:
         by_group.setdefault(clips[i].group, []).append(i)
     for group, idxs in by_group.items():
-        if len(idxs) < 4:
+        if len(idxs) < 2:
             continue
         idxs.sort(key=lambda i: _natural_key(clips[i].name))
         anchors = [i for i in idxs if clips[i].confidence >= 0.4]
-        if len(anchors) < 2:
+        if not anchors:
             continue
         deltas = [clips[i].offset - clips[i].created for i in anchors
                   if clips[i].created]
@@ -1542,9 +1542,9 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
                          if clips[j].confidence >= 0.4), None)
             nxt = next((clips[j] for j in idxs[pos + 1:]
                         if clips[j].confidence >= 0.4), None)
-            out_of_seq = ((prev and c.offset < prev.offset - 1.0)
-                          or (nxt and c.offset > nxt.offset + 1.0))
-            if out_of_seq and c.confidence < 0.4 and deltas and c.created:
+            out_of_seq = ((prev and c.offset < prev.offset + prev.duration - 1.0)
+                          or (nxt and c.offset + c.duration > nxt.offset + 1.0))
+            if out_of_seq and deltas and c.created and c not in [clips[a] for a in anchors]:
                 c.offset = c.created + float(np.median(deltas))
                 c.method, c.confidence = "sequence-clock", 0.45
                 c.notes.append("audio peak broke filename sequence - "
