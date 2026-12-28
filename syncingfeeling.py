@@ -1206,7 +1206,7 @@ def _refine_near(a, b, approx_lag, window=2.0):
 def align(clips, faces=True, drift=True, transcript=False, progress=log, markers=None, ignore_hours=False,
           threshold=0.08, accuracy=3, order="auto", last_try=False,
           track_settings=None, forbidden_pairs=(), forbidden_shifts=None,
-          stages_out=None, methods=()):
+          stages_out=None, methods=(), pair_faces=True):
     track_settings = track_settings or {}
     for c in clips:      # per-track overrides: wave_source etc.
         ts = {**track_settings.get("*", {}), **track_settings.get(c.group, {})}
@@ -1283,7 +1283,7 @@ def align(clips, faces=True, drift=True, transcript=False, progress=log, markers
     def _pair_inner(i, j):
         ts = {**track_settings.get(clips[i].group, {}),
               **track_settings.get(clips[j].group, {})}
-        cands = pair_candidates(clips[i], clips[j], faces=faces,
+        cands = pair_candidates(clips[i], clips[j], faces=pair_faces,
                                 accuracy=int(ts.get("accuracy", accuracy)),
                                 order=ts.get("order", order))
         bad_shifts = forb_shifts.get(clips[j].path, forb_shifts.get(clips[j].name, []))
@@ -4435,7 +4435,8 @@ def run(folder, out_dir=None, fps=None, faces=True, drift=True,
           order=order, last_try=last_try, track_settings=track_settings,
           forbidden_pairs=forbidden_pairs,
           forbidden_shifts=forbidden_shifts, stages_out=stages_out,
-          methods=methods, markers=markers, ignore_hours=ignore_hours)
+          methods=methods, markers=markers, ignore_hours=ignore_hours,
+          pair_faces=(preset != "sound"))
     if audio_offset_frames:
         off_fps = fps
         if not off_fps:
