@@ -380,10 +380,15 @@ def scan(root, group_mode="auto", omit_exts=(), prefer_proxies=False,
          time_source="auto"):
     root = Path(root).expanduser()
     omit = {e.lower() if e.startswith(".") else "." + e.lower() for e in omit_exts}
+    skip_dirs = {"selects", "others", "rejects", "proxies", "proxy",
+                 ".videoselects", "syncingfeeling-output", "transcoded",
+                 "baked", "joined", "drift-corrected"}
     files = [p for p in sorted(root.rglob("*"))
              if p.is_file() and p.suffix.lower() in MEDIA_EXTS - omit
              and not p.name.startswith(".")
-             and "proxy" not in p.parent.name.lower()]
+             and not any(part.lower() in skip_dirs
+                         or part.startswith(".")
+                         for part in p.relative_to(root).parts[:-1])]
     from concurrent.futures import ThreadPoolExecutor as _TPE
     def _safe(p):
         try:
