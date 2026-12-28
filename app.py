@@ -47,8 +47,8 @@ td,th{padding:7px 8px;border-bottom:1px solid #3a2e22;text-align:left;vertical-a
 .good{color:#9fd08a}.mid{color:#e8c476}.bad{color:#ef8f8f}
 .bar-row{display:flex;align-items:center;gap:10px;margin:5px 0;font-size:13px}
 .bar-label{width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}
-.bar-track{flex:1;background:#14100d;border-radius:5px;height:16px;position:relative}
-.bar{position:absolute;height:16px;border-radius:5px;background:#8a2b3a}
+.bar-track{flex:1;background:#14100d;border-radius:5px;height:44px;position:relative;overflow:hidden}
+.bar{position:absolute;height:44px;border-radius:5px;background:#8a2b3a;background-size:cover;background-position:center;overflow:hidden}
 a{color:#e8c476}
 </style></head><body>
 <h1>SyncingFeeling</h1>
@@ -289,10 +289,12 @@ function show(d){
  for(const g of groups){
   h+='<div class=bar-row><div class=bar-label>'+esc(g)+'</div><div class=bar-track>';
   for(const c of d.clips.filter(c=>c.group===g)){
+   const ci=d.clips.indexOf(c);
    const col=c.label==='unsynced'?'#ef8f8f':c.label==='uncertain'?'#e8c476':'#9fd08a';
-   h+='<div class=bar title="'+esc(c.name)+' '+Math.round(c.confidence*100)+'%" style="left:'+(100*c.offset/end)+
-      '%;width:'+Math.max(0.4,100*c.duration/end)+'%;background:'+col+
-      ';opacity:'+(0.35+0.65*c.confidence)+'"></div>';}
+   h+='<div class=bar data-ci="'+ci+'" title="'+esc(c.name)+' '+Math.round(c.confidence*100)+'%" style="left:'+(100*c.offset/end)+
+      '%;width:'+Math.max(0.4,100*c.duration/end)+'%;background-color:'+col+
+      ';background-image:url(/thumb?i='+ci+'&f=0.25);opacity:'+(0.55+0.45*c.confidence)+'">'+
+      '<canvas class=barwave width=400 height=44 style="width:100%;height:100%"></canvas></div>';}
   h+='</div></div>';}
  h+='<p><a href="/download?f='+encodeURIComponent(d.mc)+'">Download Multicam FCPXML</a>'+
     ' (true multicam clip, Speed Editor CAM buttons) &nbsp; '+
@@ -307,6 +309,16 @@ function show(d){
      esc(c.notes.join('; '))+'</td></tr>';});
 
  $('result').innerHTML=h+'</table>';$('result').style.display='block';
+ document.querySelectorAll('.bar').forEach(el=>{
+  const ci=+el.dataset.ci;
+  fetch('/peaks?i='+ci).then(r=>r.json()).then(p=>{
+   const cv=el.querySelector('canvas'),ctx=cv.getContext('2d');
+   ctx.fillStyle='rgba(20,16,13,0.55)';ctx.fillRect(0,0,400,44);
+   ctx.fillStyle='#f2e7d5';
+   const pk=p.peaks||[];
+   for(let k=0;k<pk.length;k++){const x=k/pk.length*400,ph=Math.max(1,pk[k]*40);
+    ctx.fillRect(x,(44-ph)/2,Math.max(1,400/pk.length),ph);}
+  }).catch(()=>{});});
  if(d.stages&&d.stages.length>1)
   $('stages').innerHTML='Stage: '+d.stages.map((s,i)=>
    '<button class=ghost onclick="act(\'stage\','+i+')">'+esc(s.name)+
