@@ -1242,11 +1242,11 @@ def align_camera(clips, progress=log, threshold=0.08):
         # anchor: longest clip with audio, best sound match to reference
         anchor, best = None, None
         for c in sorted((m for m in members if m.has_audio),
-                        key=lambda m: -m.duration)[:4]:
+                        key=lambda m: -m.duration)[:8]:
             cands = pair_candidates(ref, c, order="ignore")
             if cands and (best is None or cands[0]["audio"] > best["audio"]):
                 anchor, best = c, cands[0]
-        if anchor is None or best["audio"] < threshold:
+        if anchor is None or best["audio"] < 0.03:
             progress(f"{group}: no sound anchor, file time only")
             # file time vs reference if that clock looks sane, else
             # the median camera delta
