@@ -2031,13 +2031,16 @@ def export_fcpxml_multicam(clips, out_path, fps=None, name="SyncingFeeling Multi
             else:
                 fid = next(k for k, v in fmt_ids.items()
                            if v == (c.width, c.height))
-        _sub(resources, "asset", id=aid, name=c.name,
+        asset = _sub(resources, "asset", id=aid, name=c.name,
              src=Path(c.path).resolve().as_uri(), start="0s",
              duration=T(c.duration), hasVideo="1" if c.has_video else "0",
              hasAudio="1" if c.has_audio else "0", format=fid,
              audioSources="1" if c.has_audio else "0",
              audioChannels=str(c.channels or 0),
              audioRate=str(c.samplerate or 48000))
+        # FCPXML 1.10: Resolve reads media-rep, ignores asset src
+        _sub(asset, "media-rep", kind="original-media",
+             src=Path(c.path).resolve().as_uri())
     media = _sub(resources, "media", id="mc1", name=name)
     multicam = _sub(media, "multicam", format="r1")
     angle_ids = {}
